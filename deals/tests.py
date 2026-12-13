@@ -3434,6 +3434,21 @@ class VentureIntelligenceViewTests(TestCase):
         self.assertEqual(response.data["profile"]["cin"], "U74999KA2012PTC066107")
 
     @patch("deals.tasks.enrich_deal_vi_async_task.apply_async")
+    def test_peer_enrichment_returns_to_competitors(self, mock_apply_async):
+        mock_apply_async.return_value.id = "celery-vi-peer"
+        response = self.client.post(
+            reverse("deal-enrich", kwargs={"pk": self.deal.id}),
+            {"company_name": "Example Peer", "relation_type": "competitor", "async": True},
+            format="json",
+        )
+        self.assertEqual(response.status_code, 200)
+        audit = AIAuditLog.objects.get(id=response.data["audit_log_id"])
+        self.assertEqual(
+            audit.source_metadata["result_route"],
+            f"/deals/{self.deal.id}?tab=competitors#venture-intelligence-section",
+        )
+
+    @patch("deals.tasks.enrich_deal_vi_async_task.apply_async")
     def test_async_enrich_creates_ai_history_record(self, mock_apply_async):
         mock_apply_async.return_value.id = "celery-vi-1"
 

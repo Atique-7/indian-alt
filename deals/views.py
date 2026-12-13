@@ -3730,7 +3730,7 @@ class DealEnrichView(APIView):
                     "relation_type": relation_type,
                     "company_name": company_name,
                     "cin": cin,
-                    "result_route": f"/deals/{deal.id}?tab=key-financials#venture-intelligence-section",
+                    "result_route": f"/deals/{deal.id}?tab={'competitors' if relation_type == 'competitor' else 'key-financials'}#venture-intelligence-section",
                 },
             )
             task = enrich_deal_vi_async_task.apply_async(
