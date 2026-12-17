@@ -129,6 +129,14 @@ class Industry(models.Model):
         return self.name
 
 
+class IndustryAlias(models.Model):
+    """An alias retained after a reviewed industry merge."""
+
+    key = models.CharField(max_length=255, unique=True)
+    label = models.CharField(max_length=255)
+    industry = models.ForeignKey(Industry, on_delete=models.CASCADE, related_name="aliases")
+
+
 class IndustryDocument(models.Model):
     id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
     industry = models.ForeignKey(Industry, on_delete=models.CASCADE, related_name="documents")

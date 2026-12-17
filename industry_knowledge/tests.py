@@ -185,6 +185,10 @@ class IndustryViewSetTests(TestCase):
 
         cold_chain = Industry.objects.get(name="Cold Chain")
         fintech = Industry.objects.get(name="Fintech")
+        cold_chain.preferred_domains = ["source.example"]
+        cold_chain.research_instructions = "Prefer dated industry reports."
+        cold_chain.save()
+        child = Industry.objects.create(name="Cold storage", parent=cold_chain)
 
         merge_response = self.client.post("/api/industry-knowledge/industries/merge/", {
             "source_industry_id": str(cold_chain.id),
@@ -195,6 +199,19 @@ class IndustryViewSetTests(TestCase):
         self.deal3.refresh_from_db()
         self.assertEqual(self.deal3.industry, "Fintech")
         self.assertFalse(Industry.objects.filter(name="Cold Chain").exists())
+        child.refresh_from_db()
+        fintech.refresh_from_db()
+        self.assertEqual(child.parent_id, fintech.pk)
+        self.assertEqual(fintech.preferred_domains, ["source.example"])
+        self.assertIn("dated industry reports", fintech.research_instructions)
+
+        from industry_knowledge.services import industry_for_label, sync_industries_from_deals
+        imported = Deal.objects.create(title="Imported after merge", industry=" cold  chain ")
+        sync_industries_from_deals()
+        imported.refresh_from_db()
+        self.assertEqual(imported.industry, fintech.name)
+        self.assertEqual(industry_for_label("COLD CHAIN"), fintech)
+        self.assertFalse(Industry.objects.filter(name__iexact="Cold Chain").exists())
 
         provenance = DealFieldProvenance.objects.filter(deal=self.deal3, field_name="industry").first()
         self.assertIsNotNone(provenance)

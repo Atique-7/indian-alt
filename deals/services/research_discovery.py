@@ -185,8 +185,8 @@ class ResearchDiscoveryService:
                     continue
                 if query:
                     queries.append(f"site:{rule.domain} {query}")
-        from industry_knowledge.models import Industry
-        preference = Industry.objects.filter(name__iexact=industry).first() if industry else None
+        from industry_knowledge.services import industry_for_label
+        preference = industry_for_label(industry)
         if preference:
             domains = preference.preferred_domains or []
             self.preferred_publishers.update(domains)

@@ -151,23 +151,48 @@ def ingest_source(source):
 
 
 def sync_industries_from_deals() -> int:
-    """Ensure all distinct non-empty Deal.industry values exist in Industry table."""
+    """Keep the catalog in sync and resolve aliases from previous merges."""
+    from django.db import transaction
     from deals.models import Deal
-    from .models import Industry
+    from .models import Industry, IndustryAlias
 
-    existing_names = set(Industry.objects.values_list("name", flat=True))
-    raw_industries = (
-        Deal.objects.exclude(industry__isnull=True)
-        .exclude(industry="")
-        .values_list("industry", flat=True)
-        .distinct()
-    )
-    missing_names = {name.strip() for name in raw_industries if name and name.strip()} - existing_names
-    if missing_names:
-        objs = [Industry(name=name) for name in sorted(missing_names)]
-        Industry.objects.bulk_create(objs, ignore_conflicts=True)
-        return len(objs)
-    return 0
+    with transaction.atomic():
+        existing_names = set(Industry.objects.values_list("name", flat=True))
+        aliases = dict(IndustryAlias.objects.values_list("key", "industry__name"))
+        names_by_key = {}
+        for name in sorted(existing_names):
+            key = industry_alias_key(name)
+            names_by_key[key] = name if key not in names_by_key else None
+        raw_labels = set(Deal.objects.exclude(industry__isnull=True).exclude(industry="")
+                         .values_list("industry", flat=True).distinct())
+        missing = set()
+        for label in raw_labels:
+            key = industry_alias_key(label)
+            if label in existing_names and key not in aliases:
+                continue
+            canonical = aliases.get(key) or names_by_key.get(key) or label.strip()
+            if not canonical:
+                continue
+            if canonical != label:
+                Deal.objects.filter(industry=label).update(industry=canonical)
+            if canonical not in existing_names:
+                missing.add(canonical)
+        Industry.objects.bulk_create([Industry(name=name) for name in sorted(missing)], ignore_conflicts=True)
+        return len(missing)
+
+
+def industry_alias_key(value):
+    return " ".join((value or "").casefold().split())[:255]
+
+
+def industry_for_label(label):
+    """Resolve a raw industry label for callers that run before catalog sync."""
+    from .models import Industry, IndustryAlias
+
+    if not label:
+        return None
+    alias = IndustryAlias.objects.select_related("industry").filter(key=industry_alias_key(label)).first()
+    return alias.industry if alias else Industry.objects.filter(name__iexact=label.strip()).first()
 
 
 MAIN_INDUSTRY_RULES = {
@@ -210,7 +235,6 @@ def classify_industry_name(value: str) -> tuple[str, str]:
 def reconcile_industry_taxonomy() -> dict:
     """Deduplicate formatting variants and assign a conservative two-level taxonomy."""
     from django.db import transaction
-    from deals.models import Deal
     from .models import Industry
 
     sync_industries_from_deals()
@@ -218,7 +242,12 @@ def reconcile_industry_taxonomy() -> dict:
     with transaction.atomic():
         by_key = {}
         industry_rows = list(Industry.objects.all())
-        industry_rows.sort(key=lambda item: (_industry_key(item.name), len(item.name), item.name.casefold()))
+        industry_rows.sort(key=lambda item: (
+            _industry_key(item.name),
+            item.classification_status != "HUMAN_REVIEWED",
+            item.name not in MAIN_INDUSTRY_RULES,
+            len(item.name), item.name.casefold(), item.name,
+        ))
         for industry in industry_rows:
             key = _industry_key(industry.name)
             if not key:
@@ -227,16 +256,9 @@ def reconcile_industry_taxonomy() -> dict:
             if target is None:
                 by_key[key] = industry
                 continue
-            Deal.objects.filter(industry=industry.name).update(industry=target.name)
-            industry.documents.update(industry=target)
-            industry.sub_industries.update(parent=target)
-            for article in industry.news_articles.all():
-                if target.news_articles.filter(url=article.url).exists():
-                    article.delete()
-                else:
-                    article.industry = target
-                    article.save(update_fields=["industry"])
-            industry.delete()
+            if industry.classification_status == "HUMAN_REVIEWED":
+                continue
+            merge_industries(source_ids=[industry.pk], target_id=target.pk)
             merged += 1
 
         parents = {}
@@ -330,7 +352,7 @@ def merge_industries(
     from django.db import transaction
     from deals.models import Deal
     from deals.services.field_provenance import record_deal_field_changes
-    from .models import Industry, IndustryNewsArticle
+    from .models import Industry, IndustryAlias, IndustryNewsArticle
 
     if not source_ids:
         raise ValueError("At least one source industry must be selected for merge.")
@@ -358,6 +380,14 @@ def merge_industries(
     source_names = [s.name for s in sources]
 
     with transaction.atomic():
+        source_keys = {source.pk for source in sources}
+        ancestor_id = target.parent_id
+        seen_ancestors = {target.pk}
+        while ancestor_id:
+            if ancestor_id in source_keys or ancestor_id in seen_ancestors:
+                raise ValueError("Select a target outside the source industry's descendants.")
+            seen_ancestors.add(ancestor_id)
+            ancestor_id = Industry.objects.filter(pk=ancestor_id).values_list("parent_id", flat=True).first()
         for source in sources:
             deals = list(Deal.objects.filter(industry=source.name))
             for deal in deals:
@@ -373,6 +403,12 @@ def merge_industries(
                 total_deals_updated += len(deals)
 
             source.documents.all().update(industry=target)
+            source.sub_industries.update(parent=target)
+            target.preferred_domains = list(dict.fromkeys([*(target.preferred_domains or []), *(source.preferred_domains or [])]))
+            if source.research_instructions and source.research_instructions not in target.research_instructions:
+                target.research_instructions = "\n\n".join(
+                    text for text in (target.research_instructions, source.research_instructions) if text
+                )
 
             for article in source.news_articles.all():
                 if IndustryNewsArticle.objects.filter(industry=target, url=article.url).exists():
@@ -393,9 +429,15 @@ def merge_industries(
                 elif source.context.strip() not in target.context:
                     target.context = f"{target.context}\n\n---\nMerged from {source.name}:\n{source.context.strip()}"
 
+            source.aliases.update(industry=target)
+            if industry_alias_key(source.name) != industry_alias_key(target.name):
+                IndustryAlias.objects.update_or_create(
+                    key=industry_alias_key(source.name),
+                    defaults={"label": source.name, "industry": target},
+                )
             source.delete()
 
-        target.save(update_fields=["overview", "context", "updated_at"])
+        target.save(update_fields=["overview", "context", "preferred_domains", "research_instructions", "updated_at"])
 
     return {
         "status": "success",
