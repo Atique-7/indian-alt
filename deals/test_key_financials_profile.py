@@ -36,15 +36,11 @@ class KeyFinancialsProfileTests(TestCase):
         self.assertEqual(len(payload['financial_statements']), 1)
         self.assertEqual(payload['financial_statements'][0]['fy'], 'FY26')
 
-    def test_accepted_table_drives_profile_without_another_model_request(self):
+    def test_accepted_table_without_source_snapshot_cannot_publish(self):
         deal = Deal.objects.create(title='Reviewed target')
         summary = sync_section(deal, section(), 'accepted-report')
-        statement = deal.vi_relations.get().company_profile.financial_statements.get()
-        self.assertEqual(statement.data['revenue'], '459.00 INR Cr')
-        self.assertEqual(statement.data['ebitda'], '50.49 INR Cr')
-        self.assertEqual(statement.data['ebitda_margin'], '11.00%')
-        self.assertEqual(summary['source'], 'accepted_key_financials')
-        self.assertNotIn('FY27E', list(deal.vi_relations.get().company_profile.financial_statements.values_list('fy', flat=True)))
+        self.assertEqual(summary['status'], 'not_synced')
+        self.assertFalse(deal.vi_relations.exists())
 
     def test_native_units_are_preserved_and_never_assigned_crores(self):
         payload, _, _ = section_payload(section().replace('INR Cr', 'Native model units; currency/scale Not provided'), 'report')

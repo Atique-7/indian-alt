@@ -95,13 +95,9 @@ def sync_section(deal, section, source_id):
     if '### Source gaps and calculation issues' in section or section_validation_warnings(source_id):
         return {'source': 'accepted_key_financials', 'source_audit_id': str(source_id), 'status': 'not_synced',
                 'warning': 'The draft was saved with unresolved source or calculation issues; its figures have not been promoted to the financial profile.'}
-    from deals.services.internal_financial_profile import InternalFinancialProfileService
-    payload, citations, evidence = section_payload(section, source_id)
-    if not payload['financial_statements']:
-        return {'source': 'accepted_key_financials', 'source_audit_id': str(source_id), 'status': 'not_synced',
-                'warning': 'No supported scalar fiscal-period values are available for the financial profile.'}
-    result = InternalFinancialProfileService().persist(deal=deal, payload=payload, citations=citations, evidence_by_ref=evidence)
-    return {**result, 'source': 'accepted_key_financials', 'source_audit_id': str(source_id)}
+    return {'source': 'accepted_key_financials', 'source_audit_id': str(source_id), 'status': 'not_synced',
+            'warning': 'No linked financial snapshot. Report citations alone cannot verify profile values.'}
+
 
 def latest_accepted_section(deal):
     from ai_orchestrator.models import AIAuditLog

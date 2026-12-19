@@ -1,6 +1,7 @@
 """A single, consistent income statement for the Key Financials section."""
 import re
-from decimal import Decimal, localcontext
+from decimal import Decimal, InvalidOperation, localcontext
+from deals.services.financial_units import amount_units, SCALE_PATTERNS
 
 FINANCIAL_BASIS_RULE = (
     "Financial arithmetic and reporting basis: 1 crore = 10,000,000 currency units; "
@@ -121,15 +122,12 @@ def prepared_display_values(fact: dict) -> dict:
     if not any(label in names for names in FINANCIAL_SOURCE_ALIASES.values()) or '%' in fact.get('number_format', ''):
         return {}
     currencies, scales = set(), set()
-    for unit in fact.get('unit_labels') or []:
-        for currency, pattern in [('INR', r'₹|\b(?:INR|rupees?)\b'), ('USD', r'\bUSD\b'),
-                                  ('EUR', r'\bEUR\b|€'), ('GBP', r'\bGBP\b|£')]:
-            if re.search(pattern, unit, re.I): currencies.add(currency)
-        matched = False
-        for pattern, scale in [(r'\b(?:crores?|cr)\b', 10000000), (r'\b(?:lakhs?|lacs?)\b', 100000),
-                               (r'\b(?:millions?|mn|mln)\b', 1000000), (r'\b(?:thousands?|000)\b', 1000)]:
-            if re.search(pattern, unit, re.I): scales.add(scale); matched = True
-        if not matched and re.search(r'₹|€|£|\b(?:INR|USD|EUR|GBP|rupees?)\b', unit, re.I): scales.add(1)
+    for unit in fact.get("unit_labels") or []:
+        codes, names = amount_units(str(unit))
+        currencies.update(codes)
+        scales.update(SCALE_PATTERNS[name][0] for name in names)
+        if codes and not names:
+            scales.add(1)
     if len(currencies) != 1 or len(scales) != 1 or isinstance(fact.get('value'), bool):
         return {}
     try:
@@ -242,6 +240,39 @@ def financial_bridge_errors(rows: list[list[str]]) -> list[str]:
     return errors
 
 
+def annual_period_matches(requested, fact):
+    """Prevent subperiod and scenario substitutions in annual statements."""
+    source = str(fact.get("period") or "")
+    resolved = fact.get("resolved_period") or {}
+    if any(scope != "annual" for scope in (
+        fact.get("period_scope", "annual"), resolved.get("scope", "annual")
+    )):
+        return False
+    if re.search(r"\b(?:Q[1-4]|H[12]|YTD|LTM|TTM|quarter|monthly|budget)", source + " " + requested, re.I):
+        return False
+    key = financial_period_key(requested)
+    if not key or (resolved.get("year") is not None and resolved["year"] != int(key[1])):
+        return False
+
+    def scenario(label):
+        if re.search(r"\d\s*[EFP]\b|\b(?:forecast|projected|estimate[ds]?)\b", label, re.I):
+            return "forecast"
+        if re.search(r"\d\s*A\b|\bactuals?\b", label, re.I):
+            return "actual"
+
+    status = resolved.get("status")
+    if status == "budget":
+        return False
+    statuses = {s for s in [status, scenario(source), scenario(requested)] if s and s != "unknown"}
+    if len(statuses) > 1 or financial_period_key(source) != key:
+        return False
+    source_status = scenario(source) or (status if status != "unknown" else None)
+    requested_status = scenario(requested)
+    if requested_status and source_status:
+        return requested_status == source_status
+    return source_status != "forecast"
+
+
 def financial_source_errors(rows: list[list[str]], citations: list[dict], *, check_citation_support: bool = True, unverified: list[str] | None = None) -> list[str]:
     """Compare direct workbook figures with cited saved values in the same period and units.
 
@@ -249,12 +280,12 @@ def financial_source_errors(rows: list[list[str]], citations: list[dict], *, che
     functions. Unknown source periods or units are not claimed as verified.
     """
     def scale(text):
-        for pattern, value in [(r"\b(?:crores?|cr)\b", 10_000_000), (r"\b(?:lakhs?|lacs?)\b", 100_000),
-                               (r"\b(?:millions?|mn)\b", 1_000_000), (r"\b(?:thousands?|000)\b", 1000),
-                               (r"₹|\b(?:rupees?|INR|USD)\b", 1)]:
-            if re.search(pattern, text, re.I):
-                return Decimal(value)
-        return None
+        codes, scales = amount_units(text)
+        if len(scales) > 1 or len(codes) > 1:
+            return None
+        if scales:
+            return Decimal(SCALE_PATTERNS[next(iter(scales))][0])
+        return Decimal(1) if codes else None
 
     def period(text):
         return financial_period_key(text)
@@ -264,13 +295,12 @@ def financial_source_errors(rows: list[list[str]], citations: list[dict], *, che
     table_scale = scale(rows[0][0])
     native_units = bool(re.search(r"native\s+(?:model\s+)?units",rows[0][0],re.I))
     def currencies(text):
-        return {code for code, pattern in [('INR', r'₹|\b(?:INR|rupees?|Rs)\b'),
-            ('USD', r'\bUSD\b'), ('EUR', r'€|\bEUR\b'), ('GBP', r'£|\bGBP\b')]
-            if re.search(pattern, text, re.I)}
+        return amount_units(text)[0]
+
     table_currencies = currencies(rows[0][0])
     if native_units: table_scale=Decimal(1)
-    if table_scale is None:
-        return []
+    if table_scale is None or len(table_currencies) > 1:
+        return ["Financial statement currency or scale is missing or ambiguous."]
     errors = []
     for metric, row in zip(FINANCIAL_ROWS, rows[2:]):
         for column, cell in enumerate(row[1:], 1):
@@ -287,12 +317,23 @@ def financial_source_errors(rows: list[list[str]], citations: list[dict], *, che
             for number in references:
                 citation = by_number.get(int(number), {})
                 workbook_references |= bool(re.search(r"\.(?:xlsx|xlsm|xlsb|xls)$", str(citation.get("title") or ""), re.I))
+                if (citation.get("current_source_hash") and citation.get("source_hash")
+                        and citation["current_source_hash"] != citation["source_hash"]):
+                    errors.append(f"{metric} cites a superseded source revision.")
+                    continue
                 snapshot_cell = citation.get('snapshot_cell')
                 if snapshot_cell:
                     from deals.services.financial_snapshot import verified_cell_value, PNL_KEYS
                     expected_metric = PNL_KEYS[list(FINANCIAL_ROWS).index(metric)]
+                    if not annual_period_matches(rows[0][column], {
+                        'period': snapshot_cell['period']['key'],
+                        'resolved_period': snapshot_cell['period'],
+                    }):
+                        period_reviews.append(f"{metric} in {rows[0][column]} needs period verification against the cited snapshot.")
+                        continue
                     verified = verified_cell_value(snapshot_cell, citation.get('snapshot_facts') or [])
-                    if verified is not None and snapshot_cell['metric'] == expected_metric and period(snapshot_cell['period']['key']) == period(rows[0][column]) and snapshot_cell['currency'] in table_currencies:
+                    if (verified is not None and snapshot_cell['metric'] == expected_metric
+                            and snapshot_cell['currency'] in table_currencies):
                         candidates.append((verified / table_scale, 'verified snapshot inputs'))
                 facts = citation.get("financial_cells") or {}
                 location = citation.get("used_location") or citation.get("location") or ""
@@ -301,19 +342,30 @@ def financial_source_errors(rows: list[list[str]], citations: list[dict], *, che
                     facts = {exact[1]: facts[exact[1]]} if exact[1] in facts else {}
                 for address, fact in facts.items():
                     label = re.sub(r"[^a-z0-9]", "", fact.get("row_label", "").casefold())
-                    if fact.get('period_scope') == 'monthly' and not re.search(r'YTD|month|quarter|Q[1-4]', rows[0][column], re.I):
+                    if "visible_cells" in citation and address not in (citation.get("visible_cells") or []):
+                        continue
+                    if fact.get("state", "supported") != "supported" or fact.get("provenance") in {"ocr", "unverified"}:
+                        continue
+                    try:
+                        raw = Decimal(str(fact.get("value")))
+                    except InvalidOperation:
+                        continue
+                    if not raw.is_finite():
+                        continue
+                    if period(fact.get("period", "")) != period(rows[0][column]) or not fact.get("period"):
+                        if label in aliases[metric] and exact and (exact[2] is None or exact[2] == exact[1]) and fact.get("period"):
+                            wrong_precise_periods.append(f"{address} belongs to {fact['period']}")
+                        continue
+                    if not annual_period_matches(rows[0][column], fact):
                         if label in aliases[metric] and period(fact.get('period','')) == period(rows[0][column]):
-                            period_reviews.append(f'{metric} in {rows[0][column]} needs period verification: {address} is on a dated monthly schedule; verify an annual total or supported aggregation before treating it as annual.')
+                            period_reviews.append(f'{metric} in {rows[0][column]} needs period verification: {address} does not establish the requested annual period and scenario.')
                         continue
                     source_currencies = currencies(' '.join(fact.get('unit_labels') or []))
                     if table_currencies and source_currencies and table_currencies != source_currencies:
                         if label in aliases[metric] and fact.get('period') and period(fact['period']) == period(rows[0][column]):
                             errors.append(f'{metric} in {rows[0][column]} mixes report currency {sorted(table_currencies)} with cited source currency {sorted(source_currencies)}; a supported FX conversion is required.')
                         continue
-                    source_scale = next((value for text in fact.get("unit_labels") or []
-                        if (value := scale(text)) is not None and value != 1), None)
-                    if source_scale is None:
-                        source_scale = scale(" ".join(fact.get("unit_labels") or []))
+                    source_scale = scale(" ".join(fact.get("unit_labels") or []))
                     if native_units: source_scale=Decimal(1)
                     if source_scale is not None and fact.get("period") and period(fact["period"]) == period(rows[0][column]) and "%" not in fact.get("number_format", ""):
                         source_value = Decimal(str(fact["value"])) * source_scale / table_scale
@@ -326,10 +378,6 @@ def financial_source_errors(rows: list[list[str]], citations: list[dict], *, che
                     if label not in aliases[metric]:
                         if exact and (exact[2] is None or exact[2] == exact[1]) and label:
                             wrong_precise_rows.append(f"{address} is labelled {fact['row_label']!r}")
-                        continue
-                    if period(fact.get("period", "")) != period(rows[0][column]) or not fact.get("period"):
-                        if exact and (exact[2] is None or exact[2] == exact[1]) and fact.get("period"):
-                            wrong_precise_periods.append(f"{address} belongs to {fact['period']}")
                         continue
                     if "%" in fact.get("number_format", ""):
                         continue

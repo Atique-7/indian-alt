@@ -215,6 +215,10 @@ def process_manual_document(document_id):
                 metadata={"title": doc.title, "document_id": str(doc.id), "chunk_kind": "normalized_text", "indexing_mode": "text_only", "start": part["start"], "end": part["end"]},
             ) for part in source_segments(original, size=2400, overlap=200)]
             DocumentChunk.objects.bulk_create(chunks)
+            from django.contrib.postgres.search import SearchVector
+            DocumentChunk.objects.filter(pk__in=[chunk.pk for chunk in chunks]).update(
+                search_vector=SearchVector("search_text", config="english")
+            )
             doc.is_indexed = bool(chunks)
             doc.chunking_status = "chunked" if chunks else "failed"
             doc.last_chunked_at = timezone.now()

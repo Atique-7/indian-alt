@@ -1,6 +1,6 @@
 from types import SimpleNamespace
 from django.test import SimpleTestCase
-from deals.services.ledger_financials import snapshot
+from deals.services.ledger_financials import snapshot, for_deal, fiscal_period
 
 
 def row(year, data, statement_type='profit_loss', basis='Standalone', source='local_ai'):
@@ -57,3 +57,27 @@ class LedgerFinancialsTests(SimpleTestCase):
         self.assertEqual(result['fy'], 'FY27E')
         self.assertTrue(result['is_forecast'])
         self.assertIsNone(result['revenue_cr'])
+
+    def test_accounting_values_and_invalid_ranges(self):
+        result = snapshot([row('FY25', {'revenue': 'INR 10 Cr', 'ebitda': 'INR (2) Cr'})])
+        self.assertEqual(result['ebitda_margin_pct'], '-20')
+        self.assertIsNone(fiscal_period('FY2023-25'))
+
+    def test_target_order_does_not_mix_companies_or_prior_years(self):
+        def target(fy, value):
+            statements = SimpleNamespace(all=lambda: [row(fy, {'revenue': value})])
+            return SimpleNamespace(company_profile=SimpleNamespace(financial_statements=statements))
+        targets = [target('FY24', 'INR 10 Cr'), target('FY25', 'INR 15 Cr')]
+        for order in (targets, targets[::-1]):
+            result = for_deal(SimpleNamespace(ledger_target_relations=order))
+            self.assertEqual(result['fy'], 'FY25')
+            self.assertIsNone(result['yoy_growth_pct'])
+
+    def test_report_only_values_do_not_hide_prior_primary_data(self):
+        stale = row('FY25', {'fy': 'FY25', 'revenue': '15 INR Mn', 'ebitda_margin': '30%'})
+        source = {'source': 'local_ai', 'sources': [{'locator': {'kind': 'reviewed_key_financials'}}]}
+        stale.provenance = {'metrics': {'revenue': source, 'ebitda_margin': source}}
+        primary = row('FY24', {'revenue': '12 INR Cr', 'ebitda': '14.6%'}, source='venture_intelligence')
+        result = snapshot([stale, primary])
+        self.assertEqual((result['fy'], result['revenue_cr']), ('FY24', '12'))
+        self.assertIsNone(result['ebitda_margin_pct'])

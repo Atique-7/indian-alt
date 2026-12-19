@@ -148,3 +148,177 @@ class SnapshotIntegrityTests(SimpleTestCase):
         annual=[cell for cell in snapshot['cells'] if cell['period']['scope']=='annual']
         self.assertEqual(len(annual),3)
         self.assertEqual(len([cell for cell in snapshot['cells'] if cell['period']['scope']=='monthly']),2)
+
+
+class PublicationTests(TestCase):
+    def test_projection_checks_source_row_and_period_before_serialization(self):
+        from deals.services.financial_snapshot import project_snapshot
+        from deals.serializers import DealListSerializer
+
+        deal = Deal.objects.create(title='Synthetic target')
+        doc = document([('B1', 'INR Cr'), ('C2', 'Standalone FY24 Actual'),
+                        ('D2', 'Standalone FY24 Actual'), ('D3', 'Q1FY24'),
+                        ('D4', '2023-04-30'), ('B8', 'Revenue'), ('C8', 80),
+                        ('D8', 7), ('B19', 'Contribution margin 1'), ('C19', 24),
+                        ('B33', 'EBITDA'), ('C33', 2)])
+        result = build_snapshot([doc])
+        result['id'] = 'synthetic'
+        project_snapshot(deal, result)
+        ledger = DealListSerializer().get_ledger_financials(deal)
+        self.assertEqual((ledger['revenue_cr'], ledger['ebitda_margin_pct']), ('80', '2.5'))
+        citations = {}
+        _, gaps = render_main_table({**result, 'facts': []}, citations)
+        self.assertTrue(any(g['status'] == 'calculation_unverified' for g in gaps))
+        self.assertFalse(citations)
+        for cell in result['cells']:
+            if cell['period']['scope'] != 'annual':
+                continue
+            wrong = next(f for f in result['facts'] if f['value'] == ('7' if cell['metric'] == 'revenue' else '24'))
+            cell.update(fact_ids=[wrong['id']], selected_fact_ids=[wrong['id']],
+                        value=str(int(wrong['value']) * 10000000))
+        project_snapshot(deal, result)
+        ledger = DealListSerializer().get_ledger_financials(deal)
+        self.assertFalse(ledger and (ledger['revenue_cr'] or ledger['ebitda_margin_pct']))
+
+
+class GroundedStatementTests(SimpleTestCase):
+    def test_cross_sheet_roundoff_preserves_statement_locator_and_real_conflicts(self):
+        doc = document([('B1', 'INR'), ('C2', 'FY25 Actual'), ('B4', 'Total Revenue'),
+                        ('C4', '12345678.00000001')])
+        doc.extraction_manifest['sheets'][0]['name'] = 'Assumptions'
+        statement = document([('B1', 'INR Mn'), ('C2', 'FY25 Actual'), ('B4', 'Total Revenue'),
+                              ('C4', '12.345678')]).extraction_manifest['sheets'][0]
+        statement['name'] = 'P&L Statement'
+        doc.extraction_manifest['sheets'].append(statement)
+        citations = {}
+        table, _ = render_main_table(build_snapshot([doc]), citations)
+        self.assertIn('12.35', table)
+        self.assertEqual(citations['1']['location'], 'P&L Statement!C4')
+        statement['cells'][-1]['value'] = '12.345679'
+        self.assertEqual(build_snapshot([doc])['cells'][0]['state'], 'conflicted')
+
+    def test_missing_grid_is_flagged_and_numbers_do_not_supply_the_scale(self):
+        doc = SimpleNamespace(id='pdf', title='Scan', extraction_manifest={'pages': [
+            dict(page=2, text='45%\n55%\nEBITDA%', status='complete', provenance='native_text'),
+            dict(page=3, text='INR', status='complete', provenance='native_text',
+                 tables=[[['Metric', 'FY25'], ['Operating Revenue', '1,000']]])]})
+        result = build_snapshot([doc])
+        self.assertIn('financial_layout_missing', [i['kind'] for i in result['issues']])
+        self.assertEqual(result['facts'][0]['units']['scale'], '1')
+        self.assertEqual(result['facts'][0]['metric'], 'revenue')
+
+    def test_monthly_revenue_needs_twelve_distinct_month_ends_on_one_row(self):
+        import calendar
+        from datetime import date
+        from deals.services.financial_snapshot import verified_cell_value
+        rows = [('A1', 'INR Mn'), ('A7', 'Operating Revenue')]
+        for offset, col in enumerate('BCDEFGHIJKLM'):
+            month = (offset + 3) % 12 + 1
+            year = 2024 if month > 3 else 2025
+            end = date(year, month, calendar.monthrange(year, month)[1])
+            rows.extend([(col+'2', 'FY25'), (col+'3', f'Q{offset//3+1}FY25'),
+                         (col+'4', end.isoformat()), (col+'7', offset)])
+        result = build_snapshot([document(rows)])
+        annual, = [c for c in result['cells'] if c['period']['scope'] == 'annual']
+        self.assertEqual(verified_cell_value(annual, result['facts']), Decimal('66000000'))
+        self.assertIsNone(verified_cell_value(annual, result['facts'][:-1]))
+        self.assertEqual(annual['period']['status'], 'unknown')
+        mixed = build_snapshot([document(rows + [('M1', 'Projected>>')])])
+        self.assertIn('mixed_monthly_status', [i['kind'] for i in mixed['issues']])
+        self.assertFalse(any(c['period']['scope']=='annual' for c in mixed['cells']))
+        for altered in (rows[:-1], rows[:-1] + [('M8', 11), ('A8', 'Operating Revenue')],
+                        rows[:-2] + [('M4', '2024-03-31'), ('M7', 11)]):
+            self.assertFalse(any(c['period']['scope'] == 'annual' for c in build_snapshot([document(altered)])['cells']))
+
+    def test_selector_values_beat_dropdown_choices_and_nonfinancial_sales_rows(self):
+        from datetime import datetime
+        rows = [('B4', 'Currency'), ('C4', 'INR'), ('F4', 'INR'), ('F5', 'USD'),
+                ('B5', 'Units'), ('C5', 'Millions'), ('I4', 'Thousands'), ('I5', 'Millions'),
+                ('D9', 'Actual'), ('E9', 'Proj'), ('D10', datetime(2025, 3, 31)),
+                ('E10', datetime(2026, 3, 31)), ('B31', 'Total revenue'), ('D31', 40), ('E31', 45)]
+        doc = document(rows)
+        doc.extraction_manifest['sheets'][0]['name'] = 'Income statement'
+        staff = document([('B1','INR Mn'), ('D2','FY25 Actual'), ('B17','Sales'), ('D17',2)])
+        staff.extraction_manifest['sheets'][0]['name'] = 'Employee expense'
+        doc.extraction_manifest['sheets'].extend(staff.extraction_manifest['sheets'])
+        result = build_snapshot([doc])
+        table, _ = render_main_table(result, {})
+        self.assertIn('FY25 Actual | FY26 Forecast', table)
+        self.assertIn('40.00 [R001] | 45.00 [R002]', table)
+        self.assertEqual([f['units']['currency'] for f in result['facts'] if f['metric']=='revenue'], ['INR','INR'])
+
+    def test_four_unnamed_quarters_cannot_create_a_fiscal_year(self):
+        rows = [(a, v.replace('FY24', '') if isinstance(v, str) else v) for a,v in quarters()]
+        snapshot = build_snapshot([document(rows)])
+        self.assertFalse(any(c['period']['scope']=='annual' for c in snapshot['cells']))
+
+    def test_flattened_chart_inside_detected_table_remains_unverified(self):
+        doc = SimpleNamespace(id='chart', title='Deck', extraction_manifest={'pages': [
+            dict(page=2, status='complete', provenance='native_text', layout_review='multiple_percentages_in_cell',
+                 tables=[[['Metric (INR Mn)', 'FY25'], ['EBITDA', '45']]])]})
+        result = build_snapshot([doc])
+        self.assertEqual(result['cells'], [])
+        self.assertIn('multiple_percentages_in_cell', [i['kind'] for i in result['issues']])
+
+    def test_report_validation_requires_the_selected_statement_and_original_row(self):
+        from deals.services.financial_snapshot import validate_report
+        rows = [('B1','INR Mn'), ('C2','FY25 Actual'), ('B4','Revenue'), ('C4', 20),
+                ('B5','EBITDA'), ('C5', 4)]
+        snap = build_snapshot([document(rows)])
+        table, _ = render_main_table(snap, {})
+        self.assertEqual(validate_report(table, snap)['status'], 'supported')
+        for changed in [table.replace('EBITDA', 'Contribution Margin'), table.replace('4.00', '4.00%')]:
+            self.assertEqual(validate_report(changed, snap)['status'], 'unverified')
+        self.assertEqual(validate_report(table, {**snap, 'facts': []})['status'], 'unverified')
+
+
+class FrozenInputTests(TestCase):
+    def test_trace_pins_analysis_and_excludes_later_workbooks(self):
+        import hashlib
+        import json
+        from io import StringIO
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+        from django.core.management import call_command, CommandError
+        from deals.models import DealAnalysis
+
+        deal = Deal.objects.create(title='Synthetic audit')
+        doc = DealDocument.objects.create(deal=deal, title='one.xlsx',
+                                          extraction_manifest=document(quarters()).extraction_manifest)
+        report = DealAnalysis.objects.create(deal=deal, version=1, analysis_json={'analyst_report': 'First'})
+        DealAnalysis.objects.create(deal=deal, version=2, analysis_json={'analyst_report': 'Later'})
+        DealDocument.objects.create(deal=deal, title='two.xlsx',
+                                    extraction_manifest=document(quarters(), 'other').extraction_manifest)
+        pin = dict(deal_id=str(deal.pk), analysis_id=str(report.pk), input_document_ids=[str(doc.pk)],
+                   analyst_report_sha256=hashlib.sha256(b'First').hexdigest())
+        with TemporaryDirectory() as tmp:
+            cohort, output = Path(tmp)/'pins.json', Path(tmp)/'out.json'
+            cohort.write_text(json.dumps([pin]))
+            options = dict(cohort_file=str(cohort), output=str(output), trace=True, stdout=StringIO())
+            call_command('audit_financial_pipeline', **options)
+            result, = json.loads(output.read_text())
+            self.assertEqual(result['source_analysis_id'], str(report.pk))
+            self.assertEqual(result['coverage']['source_count'], 1)
+            self.assertEqual(len(result['trace'][0]['inputs']), 4)
+            self.assertNotIn('snapshot_table', options['stdout'].getvalue())
+            self.assertFalse(FinancialSnapshot.objects.exists())
+            report.analysis_json = {'analyst_report': 'Edited'}
+            report.save()
+            with self.assertRaises(CommandError):
+                call_command('audit_financial_pipeline', **options)
+
+    def test_total_revenue_requires_review_and_ambiguous_target_blocks_sync(self):
+        from deals.services.financial_snapshot import project_snapshot
+        from deals.models import VentureIntelligenceCompanyProfile, VentureIntelligenceCompanyRelation
+        deal = Deal.objects.create(title='Synthetic target')
+        snapshot = build_snapshot([document([('A1','INR Mn'), ('B2','FY25 Actual Standalone'),
+                                             ('A3','Total Revenue'), ('B3',10)])])
+        project_snapshot(deal, snapshot)
+        row = deal.vi_relations.get().company_profile.financial_statements.get()
+        self.assertNotIn('revenue', row.data)
+        self.assertEqual(row.provenance['metrics']['revenue']['status'], 'definition_review')
+        other = VentureIntelligenceCompanyProfile.objects.create(name='Second', company_type='private',
+                                                                  data_source='internal_documents')
+        VentureIntelligenceCompanyRelation.objects.create(deal=deal, company_profile=other, relation_type='target')
+        self.assertEqual(project_snapshot(deal, snapshot)['status'], 'not_synced')
+        self.assertFalse(other.financial_statements.exists())

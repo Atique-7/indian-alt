@@ -2002,7 +2002,7 @@ class UniversalChatService:
         self._align_sector_industry_filter_intent(normalized["hard_filters"], user_message)
         self._demote_thematic_named_deals(normalized, user_message)
 
-        if normalized["stats_mode"] == "none" and self._looks_like_evidence_retrieval_request(user_message):
+        if normalized["stats_mode"] == "none" and evidence_preference == "mixed" and self._looks_like_evidence_retrieval_request(user_message):
             normalized["evidence_preference"] = "documents"
 
         if normalized["stats_mode"] != "none":
@@ -3191,7 +3191,18 @@ class UniversalChatService:
 
     def _search_ranked_chunks(self, plan: Dict[str, Any], deals: List[Deal], document_ids: List[str] = None) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
         self._trace_chunks("start_search_ranked_chunks", deals=len(deals), selection_mode=plan.get("selection_mode"), document_ids_filter=len(document_ids) if document_ids else 0)
-        if (plan.get("stats_mode") or "none") != "none" and int(plan.get("global_chunk_limit") or 0) == 0:
+        restricted = "_evidence_source_ids" in plan or document_ids is not None
+        search_source_ids = None
+        if "_evidence_source_ids" in plan:
+            search_source_ids = [str(x) for x in plan["_evidence_source_ids"] or [] if x]
+        if document_ids is not None:
+            search_source_ids = [str(x) for x in document_ids if x and
+                                 (search_source_ids is None or str(x) in search_source_ids)]
+        evidence_source_types = set(plan.get("_evidence_source_types") or [])
+        stats_only = (plan.get("stats_mode") or "none") != "none" and int(plan.get("global_chunk_limit") or 0) == 0
+        scoped_deals = self._scope_deals_for_chunk_retrieval(plan, deals) if deals and not stats_only else []
+        if (not scoped_deals or (restricted and not search_source_ids)
+                or ("_evidence_source_types" in plan and not evidence_source_types)):
             return [], {
                 "candidate_chunk_count": 0,
                 "scored_chunk_count": 0,
@@ -3210,18 +3221,7 @@ class UniversalChatService:
             }
 
         retrieval_settings = self._stage_settings("chunk_retrieval")
-        scoped_deals = self._scope_deals_for_chunk_retrieval(plan, deals)
         deal_ids = [str(deal.id) for deal in scoped_deals]
-        
-        # Use provided document_ids to restrict semantic search if available
-        evidence_scope_active = "_evidence_source_ids" in plan
-        search_source_ids = plan.get("_evidence_source_ids") or None
-        evidence_source_types = set(plan.get("_evidence_source_types") or [])
-        if document_ids:
-            # Normalize and resolve potential OneDrive IDs or titles if needed, 
-            # but usually source_id is the primary UUID or specific identifier.
-            search_source_ids = [str(did) for did in document_ids if did]
-
         candidate_limit = self._cap(int(retrieval_settings.get("vector_limit") or 60), self._context_count_cap(HARD_MAX_VECTOR_CANDIDATES))
         self._trace_chunks("scoped_deals", scoped_deals=len(scoped_deals), candidate_limit=candidate_limit)
         candidate_chunks: List[DocumentChunk] = []
@@ -3230,14 +3230,13 @@ class UniversalChatService:
             semantic_queries = semantic_queries[:HARD_MAX_SEMANTIC_QUERIES]
         
         for semantic_query in semantic_queries:
-            if evidence_scope_active and not search_source_ids:
-                break
             self._trace_chunks("semantic_search_start", query=str(semantic_query)[:80])
             query_matches = self.embed_service.search_global_chunks(
                 semantic_query,
                 limit=candidate_limit,
-                deal_ids=deal_ids or None,
+                deal_ids=deal_ids,
                 source_ids=search_source_ids,
+                source_types=sorted(evidence_source_types) or None,
                 rerank=False,
             )
             if evidence_source_types:
@@ -3245,7 +3244,7 @@ class UniversalChatService:
             candidate_chunks = self._merge_chunk_pool(candidate_chunks, query_matches)
             self._trace_chunks("semantic_search_done", query_matches=len(query_matches), candidate_chunks=len(candidate_chunks))
         self._trace_chunks("synthesis_augment_start", candidate_chunks=len(candidate_chunks))
-        synthesis_document_candidates = [] if evidence_source_types else self._augment_with_synthesis_document_candidates(candidate_chunks, scoped_deals, plan)
+        synthesis_document_candidates = [] if restricted or evidence_source_types else self._augment_with_synthesis_document_candidates(candidate_chunks, scoped_deals, plan)
         candidate_chunks = self._merge_chunk_pool(candidate_chunks, synthesis_document_candidates)
         self._trace_chunks(
             "synthesis_augment_done",
@@ -3253,26 +3252,10 @@ class UniversalChatService:
             candidate_chunks=len(candidate_chunks),
         )
         self._trace_chunks("deal_summary_augment_start", candidate_chunks=len(candidate_chunks))
-        if not evidence_source_types:
+        if not restricted and not evidence_source_types:
             candidate_chunks = self._augment_with_deal_summary_candidates(candidate_chunks, scoped_deals)
         self._trace_chunks("deal_summary_augment_done", candidate_chunks=len(candidate_chunks))
-        if not candidate_chunks:
-            queryset = DocumentChunk.objects.all().select_related("deal")
-            if evidence_scope_active and not search_source_ids:
-                queryset = queryset.none()
-            if scoped_deals:
-                queryset = queryset.filter(deal__in=scoped_deals)
-            if search_source_ids:
-                queryset = queryset.filter(source_id__in=search_source_ids)
-            if evidence_source_types:
-                queryset = queryset.filter(source_type__in=evidence_source_types)
-            fallback_limit = self._cap(
-                int(retrieval_settings.get("fallback_candidate_limit") or 120),
-                self._context_count_cap(HARD_MAX_FALLBACK_CANDIDATES),
-            )
-            candidate_chunks = list(queryset.order_by("-created_at")[:fallback_limit])
-            self._trace_chunks("fallback_chunks_done", candidate_chunks=len(candidate_chunks), fallback_limit=fallback_limit)
-
+        # A retrieval miss cannot establish relevance from upload time alone.
         rerank_settings = self._stage_settings("chunk_rerank")
         chunk_rerank_candidate_limit = self._cap(
             int(rerank_settings.get("chunk_rerank_candidate_limit") or candidate_limit),
@@ -3298,7 +3281,10 @@ class UniversalChatService:
                 score += float(rerank_score) * 100
 
             distance = getattr(chunk, "distance", None)
-            if distance is not None:
+            fusion = getattr(chunk, "retrieval_rrf_score", None)
+            if isinstance(fusion, (int, float)):
+                score += fusion * 450
+            elif distance is not None:
                 score += max(0.0, 1.0 - float(distance)) * 15
 
             source_type = (chunk.source_type or "").lower()
@@ -3384,7 +3370,9 @@ class UniversalChatService:
             "dropped_by_total_cap": dropped_by_total_cap,
             "dropped_as_duplicates": dropped_as_duplicates,
             "dropped_by_zero_score": dropped_by_zero_score,
-            "chunk_ranking_pipeline": "hybrid_search+bge_cross_encoder+heuristic_evidence_priors",
+            "chunk_ranking_pipeline": ("hybrid_search+cross_encoder+heuristic_evidence_priors"
+                                       if any(isinstance(getattr(c, "rerank_score", None), (int, float))
+                                              for c in candidate_chunks) else "hybrid_search+heuristic_evidence_priors"),
             "text_model_chunk_rerank_used": False,
             "synthesis_document_candidate_count": len(synthesis_document_candidates),
             "chunk_scope_deal_ids": [str(deal.id) for deal in scoped_deals],
@@ -3482,61 +3470,23 @@ class UniversalChatService:
 
         rerank_settings = self._stage_settings("chunk_rerank")
         batch_size = max(1, int(rerank_settings.get("chunk_rerank_batch_size") or 32))
-        results: List[Dict[str, Any]] = []
+        scores = {}
         try:
             for start in range(0, len(candidate_chunks), batch_size):
-                batch_chunks = candidate_chunks[start:start + batch_size]
-                batch_documents = [
-                    self._build_chunk_rerank_document(chunk, plan)
-                    for chunk in batch_chunks
-                ]
-                batch_results = reranker.rerank(
-                    model=reranker_model,
-                    query=rerank_query,
-                    documents=batch_documents,
+                batch = candidate_chunks[start:start + batch_size]
+                results = reranker.rerank(
+                    model=reranker_model, query=rerank_query,
+                    documents=[self._build_chunk_rerank_document(chunk, plan) for chunk in batch],
                 )
-                for item in batch_results or []:
-                    index = item.get("index")
-                    if index is None:
-                        continue
-                    results.append({**item, "index": start + int(index)})
-                self._trace_chunks(
-                    "rerank_batch_done",
-                    batch_start=start,
-                    batch_size=len(batch_chunks),
-                    results=len(batch_results or []),
-                )
+                local = EmbeddingService.validated_scores(results, len(batch))
+                if local is None:
+                    raise ValueError("Incomplete or invalid reranking batch")
+                scores.update({start + i: score for i, score in local.items()})
+                self._trace_chunks("rerank_batch_done", batch_start=start, batch_size=len(batch), results=len(local))
         except Exception as exc:
-            logger.warning("Chunk reranker failed on enriched documents, falling back to default chunk rerank: %s", exc)
-            return self.embed_service._rerank_chunks(candidate_chunks, rerank_query, limit=len(candidate_chunks))
-
-        if not results:
-            return self.embed_service._rerank_chunks(candidate_chunks, rerank_query, limit=len(candidate_chunks))
-
-        scored = []
-        for item in results:
-            index = item.get("index")
-            if index is None or index < 0 or index >= len(candidate_chunks):
-                continue
-            chunk = candidate_chunks[index]
-            setattr(chunk, "rerank_score", item.get("score"))
-            scored.append((float(item.get("score") or 0.0), chunk))
-
-        scored.sort(key=lambda pair: pair[0], reverse=True)
-        deduped: List[DocumentChunk] = []
-        seen: set[tuple[str, str, int]] = set()
-        for _, chunk in scored:
-            metadata = chunk.metadata or {}
-            identity = (
-                str(chunk.source_id),
-                str(metadata.get("chunk_kind")),
-                int(metadata.get("chunk_index", 0) or 0),
-            )
-            if identity in seen:
-                continue
-            seen.add(identity)
-            deduped.append(chunk)
-        return deduped or candidate_chunks
+            logger.warning("Keeping retrieval order after enriched reranking failed: %s", exc)
+            return EmbeddingService._fallback_rank(candidate_chunks, rerank_query, len(candidate_chunks))
+        return EmbeddingService.order_by_scores(candidate_chunks, scores, len(candidate_chunks))
 
     def _merge_chunk_pool(self, *chunk_lists: List[DocumentChunk]) -> List[DocumentChunk]:
         merged: List[DocumentChunk] = []
@@ -3839,7 +3789,10 @@ class UniversalChatService:
         return (
             str(chunk.deal_id),
             (chunk.source_type or "").lower(),
-            normalized_title,
+            normalized_title or str(chunk.source_id),
+            metadata.get("source_hash"), metadata.get("family_index"),
+            metadata.get("sheet_name"), metadata.get("cell_range"), metadata.get("page"),
+            str(chunk.content).strip(),
             chunk_kind,
             chunk_index,
         )

@@ -273,12 +273,15 @@ class DocumentArtifactService:
             window: list[tuple[int, str, str, str]] = []
             window_chars = 0
 
+            row_labels = {}
+
             def flush() -> None:
                 nonlocal window, window_chars
                 if not window:
                     return
                 row_start = window[0][0]
                 row_end = window[-1][0]
+                row_context = row_labels.get(row_start)
                 columns = [
                     column
                     for _, column_start, column_end, _ in window
@@ -297,6 +300,7 @@ class DocumentArtifactService:
                         "column_start": column_start,
                         "column_end": column_end,
                         "cell_range": f"{column_start}{row_start}:{column_end}{row_end}",
+                        **({"row_context": row_context} if row_start == row_end and row_context else {}),
                         "extraction_schema_version": manifest.get("schema_version", "1"),
                     },
                 })
@@ -308,6 +312,9 @@ class DocumentArtifactService:
                     cells_by_row[row_number],
                     key=lambda item: cls._spreadsheet_column_number(item[0]),
                 )
+                first = row_cells[0][1].get("value")
+                if isinstance(first, str) and not first.startswith("="):
+                    row_labels[row_number] = first.strip()[:120]
                 rendered_cells = []
                 for column, cell in row_cells:
                     coordinate = f"{column}{row_number}"
@@ -331,20 +338,28 @@ class DocumentArtifactService:
                     if cell.get("comment"):
                         rendered += f" [comment: {cls._compact_spreadsheet_value(cell['comment'])}]"
                     rendered_cells.append(rendered)
-                row_text = " | ".join(rendered_cells)
-                row_start_column = row_cells[0][0]
-                row_end_column = row_cells[-1][0]
-                would_exceed = (
-                    window
-                    and (
-                        len(window) >= cls.SPREADSHEET_EMBEDDING_ROWS_PER_CHUNK
-                        or window_chars + len(row_text) + 1 > cls.SPREADSHEET_EMBEDDING_CHARS_PER_CHUNK
-                    )
-                )
-                if would_exceed:
+                # Pack whole cells into bands. Repeat the original row label
+                # in the search context for later bands, never as a fake cell.
+                band = []
+                size = 0
+                for (column, _), rendered in zip(row_cells, rendered_cells):
+                    if band and size + len(rendered) + 3 > cls.SPREADSHEET_EMBEDDING_CHARS_PER_CHUNK:
+                        flush()
+                        window.append((row_number, band[0][0], band[-1][0], " | ".join(x[1] for x in band)))
+                        flush()
+                        band, size = [], 0
+                    size += len(rendered) + (3 if band else 0)
+                    band.append((column, rendered))
+                row_text = " | ".join(x[1] for x in band)
+                if window and (
+                    len(window) >= cls.SPREADSHEET_EMBEDDING_ROWS_PER_CHUNK
+                    or window_chars + len(row_text) + 1 > cls.SPREADSHEET_EMBEDDING_CHARS_PER_CHUNK
+                ):
                     flush()
-                window.append((row_number, row_start_column, row_end_column, row_text))
+                window.append((row_number, band[0][0], band[-1][0], row_text))
                 window_chars += len(row_text) + 1
+                if band[0][0] != row_cells[0][0]:
+                    flush()
             flush()
         return chunks
 
@@ -1577,7 +1592,7 @@ class DocumentArtifactService:
         has_structured_chunks = bool(manifest.get("chunks")) if isinstance(manifest, dict) else False
         # Spreadsheet ranges are already purpose-built retrieval units. Splitting the
         # rendered workbook text again duplicates the same cells in the vector index.
-        if manifest_kind == "spreadsheet" and has_structured_chunks:
+        if manifest_kind == "spreadsheet" and (spreadsheet_chunks or has_structured_chunks):
             normalized_text = ""
         if normalized_text:
             splitter = RecursiveCharacterTextSplitter(

@@ -587,18 +587,19 @@ class UniversalChatServiceTests(TestCase):
 
     @patch("ai_orchestrator.services.universal_chat.AIRuntimeService.get_planner_model", return_value="planner-model")
     def test_query_planner_uses_planner_model_override(self, _planner_model):
-        self.ai_service.process_content.return_value = {
+        execute = self.ai_service.provider.execute_standard
+        execute.return_value = {"response": json.dumps({
             "query_type": "pipeline_search",
             "hard_filters": {},
-            "semantic_queries": ["Tell me about Acme"],
-        }
+            "semantic_queries": ["Acme operating results"],
+        })}
+        plan = self.service._build_query_plan("Tell me about Acme", "conv-1")
+        self.assertEqual(plan["semantic_queries"], ["Acme operating results"])
+        execute.assert_called_once()
+        self.assertEqual(execute.call_args.args[0]["model"], "planner-model")
+        self.assertIn("response_format", execute.call_args.args[0])
 
-        self.service._build_query_plan("Tell me about Acme", "conv-1")
-
-        _, kwargs = self.ai_service.process_content.call_args
-        self.assertEqual(kwargs["model_override"], "planner-model")
-
-    def test_default_flow_config_uses_deeper_retrieval_defaults(self):
+    def test_default_flow_config_uses_bounded_retrieval_defaults(self):
         config = UniversalChatFlowService.build_default_config()
         planner = next(stage for stage in config["stages"] if stage["id"] == "query_planner")
         filtering = next(stage for stage in config["stages"] if stage["id"] == "deal_filtering")
@@ -606,12 +607,12 @@ class UniversalChatServiceTests(TestCase):
         assembly = next(stage for stage in config["stages"] if stage["id"] == "context_assembly")
 
         self.assertEqual(planner["settings"]["default_deal_limit"], 20)
-        self.assertEqual(planner["settings"]["default_chunks_per_deal"], 12)
+        self.assertEqual(planner["settings"]["default_chunks_per_deal"], 6)
         self.assertEqual(planner["settings"]["max_deal_limit"], 30)
-        self.assertEqual(planner["settings"]["max_chunks_per_deal"], 20)
+        self.assertEqual(planner["settings"]["max_chunks_per_deal"], 12)
         self.assertEqual(filtering["settings"]["candidate_pool_limit"], 250)
-        self.assertEqual(retrieval["settings"]["vector_limit"], 500)
-        self.assertEqual(assembly["settings"]["max_total_chunks"], 120)
+        self.assertEqual(retrieval["settings"]["vector_limit"], 120)
+        self.assertEqual(assembly["settings"]["max_total_chunks"], 48)
 
     def test_validate_config_merges_new_default_stage_settings_into_older_configs(self):
         validated = UniversalChatFlowService.validate_config(
@@ -662,10 +663,10 @@ class UniversalChatServiceTests(TestCase):
         retrieval = next(stage for stage in validated["stages"] if stage["id"] == "chunk_retrieval")
         assembly = next(stage for stage in validated["stages"] if stage["id"] == "context_assembly")
 
-        self.assertEqual(planner["settings"]["default_chunks_per_deal"], 12)
+        self.assertEqual(planner["settings"]["default_chunks_per_deal"], 6)
         self.assertEqual(retrieval["settings"]["vector_limit"], 300)
-        self.assertEqual(retrieval["settings"]["fallback_candidate_limit"], 600)
-        self.assertEqual(assembly["settings"]["max_total_chunks"], 120)
+        self.assertEqual(retrieval["settings"]["fallback_candidate_limit"], 160)
+        self.assertEqual(assembly["settings"]["max_total_chunks"], 48)
 
     def test_normalize_plan_accepts_new_schema(self):
         normalized = self.service._normalize_plan(
@@ -698,7 +699,7 @@ class UniversalChatServiceTests(TestCase):
         self.assertEqual(normalized["result_shape"], "shortlist")
         self.assertEqual(normalized["selection_mode"], "balanced")
         self.assertEqual(normalized["stats_mode"], "none")
-        self.assertEqual(normalized["deal_limit"], 28)
+        self.assertEqual(normalized["deal_limit"], 20)  # Runtime hard cap
         self.assertEqual(normalized["chunks_per_deal"], 11)
         self.assertEqual(normalized["global_chunk_limit"], 18)
 
@@ -794,13 +795,18 @@ class UniversalChatServiceTests(TestCase):
         self.assertEqual(normalized["selection_mode"], "depth_first")
         self.assertEqual(normalized["deal_limit"], 2)
 
+    def test_prompt_placeholder_is_not_a_real_deal(self):
+        plan = self.service._normalize_plan(
+            {"named_entities": [{"type": "deal", "text": "Named Deal"}]}, "Review the reports")
+        self.assertFalse(plan["named_entities"])
+
     def test_normalize_plan_preserves_document_focused_single_deal_plan(self):
         normalized = self.service._normalize_plan(
             {
                 "query_type": "exact_lookup",
                 "hard_filters": {},
-                "named_entities": [{"type": "deal", "text": "Named Deal", "confidence": 0.98}],
-                "semantic_queries": ["Named Deal annual report", "Named Deal financial statements"],
+                "named_entities": [{"type": "deal", "text": "Acme Foods", "confidence": 0.98}],
+                "semantic_queries": ["Acme Foods annual report", "Acme Foods financial statements"],
                 "soft_constraints": [],
                 "metric_terms": [],
                 "evidence_preference": "documents",
@@ -809,11 +815,11 @@ class UniversalChatServiceTests(TestCase):
                 "needs_stats": False,
                 "stats_mode": "none",
             },
-            "go through the annual reports for a named company",
+            "go through the annual reports for Acme Foods",
         )
 
         self.assertEqual(normalized["query_type"], "exact_lookup")
-        self.assertEqual(normalized["named_entities"][0]["text"], "Named Deal")
+        self.assertEqual(normalized["named_entities"][0]["text"], "Acme Foods")
         self.assertEqual(normalized["result_shape"], "single_deal")
         self.assertEqual(normalized["evidence_preference"], "documents")
         self.assertEqual(normalized["deal_limit"], 1)
@@ -824,7 +830,7 @@ class UniversalChatServiceTests(TestCase):
             {
                 "query_type": "narrative",
                 "hard_filters": {},
-                "named_entities": [{"type": "deal", "text": "Named Deal", "confidence": 0.9}],
+                "named_entities": [{"type": "deal", "text": "Acme Foods", "confidence": 0.9}],
                 "semantic_queries": ["Tell me everything about this company"],
                 "soft_constraints": [],
                 "metric_terms": [],
@@ -837,7 +843,7 @@ class UniversalChatServiceTests(TestCase):
                 "chunks_per_deal": 2,
                 "global_chunk_limit": 8,
             },
-            "Tell me everything about Named Deal",
+            "Tell me everything about Acme Foods",
         )
 
         self.assertEqual(normalized["result_shape"], "single_deal")
@@ -864,7 +870,7 @@ class UniversalChatServiceTests(TestCase):
         self.assertEqual(plan["result_shape"], "single_deal")
         self.assertEqual(plan["selection_mode"], "depth_first")
         self.assertEqual(plan["deal_limit"], 1)
-        self.assertGreaterEqual(plan["chunks_per_deal"], 12)
+        self.assertEqual(plan["chunks_per_deal"], 8)
         self.assertGreaterEqual(plan["global_chunk_limit"], 24)
 
     def test_promote_plan_from_resolved_named_deals_promotes_small_named_sets_to_depth_first(self):
@@ -898,8 +904,8 @@ class UniversalChatServiceTests(TestCase):
             one_deal,
         )
 
-        self.assertEqual(max_per_deal, 24)
-        self.assertEqual(max_total, 90)
+        self.assertEqual(max_per_deal, 12)
+        self.assertEqual(max_total, 36)
 
     def test_compute_chunk_budgets_expands_for_single_deal_depth_first_queries(self):
         one_deal = [MagicMock(id="deal-1")]
@@ -1394,7 +1400,7 @@ class UniversalChatServiceTests(TestCase):
         self.assertEqual(diagnostics["selected_chunk_count"], 2)
         self.assertEqual(
             diagnostics["chunk_ranking_pipeline"],
-            "hybrid_search+bge_cross_encoder+heuristic_evidence_priors",
+            "hybrid_search+cross_encoder+heuristic_evidence_priors",
         )
         self.assertFalse(diagnostics["text_model_chunk_rerank_used"])
         text_model_rerank.assert_not_called()

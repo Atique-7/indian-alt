@@ -104,3 +104,37 @@ class SearchQueryPlannerTests(SimpleTestCase):
             with patch.object(service, "_search_results", side_effect=search):
                 self.assertEqual(service.search_many(["seed"]), [])
                 self.assertEqual(service.last_status, expected)
+
+class SearchConstraintTests(SimpleTestCase):
+    def test_site_boundaries(self):
+        matches = SearXNGProviderService._matches_sites
+        sites = [("", "screener.in"), ("-", "old.screener.in")]
+        self.assertTrue(matches("https://www.screener.in/company/TCS/", sites))
+        for host in ("oldscreener.in", "screener.in.example.org", "old.screener.in"):
+            self.assertFalse(matches("https://" + host, sites))
+
+    @override_settings(SEARCH_QUERY_PLANNER_ENABLED=True)
+    def test_competitor_fragments_and_listing_drift(self):
+        provider = Mock()
+        provider.execute_standard.return_value = {"response": json.dumps({
+            "intent": "competitors", "time_range": "year",
+            "queries": ["India", "grocery peers", "Acme unlisted competitors India", "Acme listed rivals India"],
+        })}
+        seed = "Acme listed grocery peers India"
+        plan = SearchQueryPlanner(provider).plan([seed], SearXNGProviderService.sanitize_query,
+            context={"purpose": "competitors", "company": "Acme"})
+        self.assertEqual(plan["queries"], [seed, "Acme listed rivals India"])
+        self.assertIsNone(plan["time_range"])
+
+    @override_settings(SEARXNG_CACHE_TTL=0, AI_WEB_SEARCH_AUDIT_ENABLED=False)
+    @patch("ai_orchestrator.services.search_provider.requests.get")
+    def test_constraints_apply_before_result_limit(self, get):
+        target = "https://reports.example.org/report.PDF?download=true"
+        get.return_value.json.return_value = {"results": [
+            {"title": "Wrong site", "url": "https://other.example/report.pdf"},
+            {"title": "HTML", "url": "https://reports.example.org/index.html"},
+            {"title": "Report", "url": target},
+        ]}
+        results = SearXNGProviderService()._search_results(
+            "site:example.org industry report filetype:pdf", 1, aggregate_engines=True)
+        self.assertEqual([item["url"] for item in results], [target])

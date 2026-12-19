@@ -1,5 +1,6 @@
 """Bounded VM planning for public searches, independent of answer generation."""
 import json
+import re
 from datetime import date
 
 from django.conf import settings
@@ -69,6 +70,33 @@ class SearchQueryPlanner:
             cleaned = [q for q in cleaned if q]
             if not cleaned:
                 raise ValueError("Empty sanitized queries")
-            return {"source": "vm", "intent": plan["intent"], "queries": cleaned, "time_range": plan["time_range"] or None}
+            # Search operators belong to each seed. Keep the original queries
+            # intact when the model cannot safely redistribute those constraints.
+            text = " ".join(seeds)
+            if re.search(r"(?i)(?<!\w)-?(site|filetype|before|after|intitle|inurl):", text):
+                cleaned = seeds
+            purpose = str((context or {}).get("purpose") or "")
+            if len(seeds) == 1 and purpose.casefold() == "competitors":
+                # Small models sometimes split the company, market and listing
+                # constraint into unrelated searches. Keep the complete seed.
+                company = sanitize((context or {}).get("company") or "").casefold()
+                required = set(re.findall(r"\b(listed|public|private|unlisted|india)\b", text.casefold()))
+                anchored = [
+                    query for query in cleaned
+                    if company in query.casefold()
+                    and required.issubset(re.findall(r"\w+", query.casefold()))
+                    and re.search(r"\b(peers?|competitors?|rivals?|alternatives?|similar)\b", query, re.I)
+                ]
+                cleaned = list(dict.fromkeys([*seeds, *anchored]))[:4]
+            history = re.search(r"(?i)\b(historical|history|all time|no date restriction|since \d{4})\b", f"{text} {purpose}")
+            window = re.search(r"(?i)\b(?:past|last|previous) (day|month|year)\b", text)
+            time_range = plan["time_range"] or None
+            if history or re.search(r"(?i)\b(before|after):", text):
+                cleaned, time_range = seeds, None
+            elif window:
+                time_range = window.group(1).lower()
+            elif not re.search(r"(?i)\b(recent|latest|today|news|current)\b", f"{text} {purpose}"):
+                time_range = None
+            return {"source": "vm", "intent": plan["intent"], "queries": cleaned, "time_range": time_range}
         except Exception as exc:
             return {**fallback, "error_type": type(exc).__name__}

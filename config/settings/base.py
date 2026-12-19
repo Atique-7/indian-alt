@@ -322,6 +322,10 @@ VDR_ARTIFACT_SEGMENT_TIMEOUT = config('VDR_ARTIFACT_SEGMENT_TIMEOUT', default=18
 VDR_ARTIFACT_CACHE_TTL = config('VDR_ARTIFACT_CACHE_TTL', default=2592000, cast=int)
 VDR_DOCUMENT_TASK_SOFT_TIME_LIMIT = config('VDR_DOCUMENT_TASK_SOFT_TIME_LIMIT', default=0, cast=int)
 VDR_DOCUMENT_TASK_TIME_LIMIT = config('VDR_DOCUMENT_TASK_TIME_LIMIT', default=0, cast=int)
+# Opt in only after a scoped replay on the deployment's own evidence.
+RAG_LEXICAL_RESCUE = config("RAG_LEXICAL_RESCUE", default=True, cast=bool)
+RAG_BM25_ENABLED = config("RAG_BM25_ENABLED", default=False, cast=bool)
+VDR_REPORT_RERANK_DEPTH = config("VDR_REPORT_RERANK_DEPTH", default=0, cast=int)
 VDR_REPORT_SECTION_CANDIDATES = config('VDR_REPORT_SECTION_CANDIDATES', default=320, cast=int)
 VDR_REPORT_SECTION_MAX_CHUNKS = config('VDR_REPORT_SECTION_MAX_CHUNKS', default=240, cast=int)
 VDR_REPORT_SECTION_MIN_CHUNKS_PER_DOCUMENT = config('VDR_REPORT_SECTION_MIN_CHUNKS_PER_DOCUMENT', default=8, cast=int)

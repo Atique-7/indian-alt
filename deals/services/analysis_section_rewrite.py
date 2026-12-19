@@ -389,7 +389,7 @@ class AnalysisSectionRewriteService:
                 query,
                 limit=limit,
                 deal_ids=[str(deal.id)],
-                source_ids=source_ids,
+                source_ids=source_ids, source_types=["meeting_note"],
             )
             chunks = [chunk for chunk in chunks if chunk.source_type == "meeting_note"]
         except Exception:
@@ -400,7 +400,6 @@ class AnalysisSectionRewriteService:
                     deal=deal,
                     source_type="meeting_note",
                     source_id__in=source_ids,
-                    embedding__isnull=False,
                 ).order_by("-created_at")[:limit]
             )
         blocks = []
@@ -446,7 +445,7 @@ class AnalysisSectionRewriteService:
                 query,
                 limit=limit,
                 deal_ids=[str(deal.id)],
-                source_ids=source_ids,
+                source_ids=source_ids, source_types=["document"],
             )
             chunks = [chunk for chunk in chunks if chunk.source_type == "document"]
         except Exception:
@@ -457,7 +456,6 @@ class AnalysisSectionRewriteService:
                     deal=deal,
                     source_type="document",
                     source_id__in=source_ids,
-                    embedding__isnull=False,
                 ).order_by("-created_at")[:limit]
             )
         blocks = []
@@ -513,7 +511,7 @@ class AnalysisSectionRewriteService:
                         query,
                         limit=limit,
                         deal_ids=[str(deal.id)],
-                        source_ids=[source_id],
+                        source_ids=[source_id], source_types=["document"],
                     )
                     chunks = [c for c in chunks if c.source_type == "document"]
                 except Exception:

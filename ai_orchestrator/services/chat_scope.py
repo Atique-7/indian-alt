@@ -115,6 +115,10 @@ def internal_citation(chunk: dict[str, Any]) -> dict[str, Any]:
             or ("Meeting transcript" if kind == "transcript" else "Deal document")
         ),
         "excerpt": str(chunk.get("text") or chunk.get("excerpt") or "")[:500],
+        "source_hash": metadata.get("source_hash"),
+        "locator": {key: metadata[key] for key in (
+            "page", "sheet_name", "cell_range", "slide", "source_bbox", "section"
+        ) if metadata.get(key) is not None},
         "meeting_at": metadata.get("meeting_at") if kind == "transcript" else None,
         "timestamp_seconds": metadata.get("timestamp_seconds") if kind == "transcript" else None,
     }

@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import re
 from collections import deque
+from datetime import date
 from graphlib import CycleError, TopologicalSorter
 
 from openpyxl.formula import Tokenizer
@@ -34,6 +35,8 @@ class WorkbookFormulaGraph:
                 self.cells[(name, address)] = cell
                 self.by_sheet[name].append((address, cell))
                 label = cell.get("cached_value") if self.formula(cell) else cell.get("value")
+                if isinstance(label, date):
+                    label = str(label)
                 if isinstance(label, str) and not label.startswith("="):
                     row, column = coordinate_to_tuple(address)
                     # Native extractors may serialize saved numbers as strings.

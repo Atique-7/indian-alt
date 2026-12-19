@@ -2,12 +2,15 @@
 import re
 from decimal import Decimal, InvalidOperation
 from django.utils import timezone
+from .financial_units import amount_units, SCALE_PATTERNS
 
 
 def fiscal_period(value):
     text = str(value or '').strip().upper()
     match = re.fullmatch(r'(?:FY\s*)?(20\d{2}|\d{2})(?:[-/](20\d{2}|\d{2}))?\s*(A|E|F|P|ACTUAL|ACTUALS|ESTIMATE|FORECAST|PROJECTED)?', text)
     if not match:
+        return None
+    if match[2] and int(match[2]) % 100 != (int(match[1]) + 1) % 100:
         return None
     year = int(match[2] or match[1])
     year = year + 2000 if year < 100 else year
@@ -20,9 +23,11 @@ def fiscal_period(value):
 
 def number(value):
     text = str(value if value is not None else '').strip().replace(',', '').replace('−', '-')
+    # Accounting exports often put the currency outside the parentheses.
+    text = re.sub(r'\(\s*(\d+(?:\.\d+)?)\s*%?\s*\)', r'-\1', text)
     if text.startswith('(') and text.endswith(')'):
         text = '-' + text[1:-1]
-    matches = re.findall(r'-?\d+(?:\.\d+)?', text)
+    matches = re.findall(r'-?(?:\d+(?:\.\d+)?|\.\d+)', text)
     if len(matches) != 1:
         return None
     try:
@@ -33,19 +38,22 @@ def number(value):
 
 
 def crore_amount(value, statement):
+    if '%' in str(value):
+        return None
     amount = number(value)
     if amount is None:
         return None
     data = statement.data or {}
     unit_text = f"{value} {data.get('currency', '')} {data.get('unit', data.get('units', ''))}".lower()
-    if re.search(r'\busd\b|\beur\b|\bgbp\b|[$€£]', unit_text):
+    currencies, scales = amount_units(unit_text)
+    if currencies - {"INR"} or len(scales) > 1:
         return None
-    for pattern, divisor in [(r'\bcrores?\b|\bcr\b', 1), (r'\blakhs?\b|\blacs?\b', 100),
-                             (r'\bbillions?\b|\bbn\b', Decimal('.01')), (r'\bmillions?\b|\bmn\b', 10),
-                             (r'\bthousands?\b|\b000s?\b', 10000)]:
-        if re.search(pattern, unit_text):
-            return amount / Decimal(divisor)
-    if '₹' in unit_text or re.search(r'\binr\b|\brupees\b|\brs\b', unit_text):
+    if scales:
+        scale = next(iter(scales))
+        if not currencies and scale not in {"Cr", "lakh"}:
+            return None
+        return amount * SCALE_PATTERNS[scale][0] / Decimal(10000000)
+    if currencies:
         return amount / Decimal(10000000)
     # The existing VI adapter and financial UI use INR crore for bare amounts.
     provenance = ((statement.provenance or {}).get('metrics') or {}).get('revenue') or {}
@@ -65,17 +73,25 @@ def snapshot(statements):
     filtered = []
     for statement in statements:
         row = copy(statement)
-        row.data = {key:value for key,value in (statement.data or {}).items()
-            if not ((statement.provenance or {}).get('metrics', {}).get(key, {}).get('status'))
-            or (statement.provenance or {}).get('metrics', {}).get(key, {}).get('status') in {'supported','derived'}}
-        filtered.append(row)
+        metrics = (statement.provenance or {}).get('metrics') or {}
+        row.data = {}
+        for key, value in (statement.data or {}).items():
+            info = metrics.get(key) or {}
+            if info.get('status') and info['status'] not in {'supported', 'derived'}:
+                continue
+            sources = info.get('sources') or []
+            if sources and all((source.get('locator') or {}).get('kind') == 'reviewed_key_financials'
+                               or source.get('title') == 'Accepted Key Financials' for source in sources):
+                continue
+            row.data[key] = value
+        if row.data.keys() - {'fy', 'fin_type', 'currency', 'unit', 'units'}:
+            filtered.append(row)
     statements = filtered
     # Once the target has a refreshed, primary-verified extraction, stale AI
     # rows from previous runs must not supply competing years or metrics.
     contract = 'primary-financial-fields-v2'
     has_verified = any(any(p.get('extraction_contract') == contract for p in ((s.provenance or {}).get('metrics') or {}).values()) for s in statements)
     if has_verified:
-        from copy import copy
         filtered = []
         for statement in statements:
             source = (statement.provenance or {}).get('metrics') or {}
@@ -132,8 +148,15 @@ def for_deal(deal):
     relations = getattr(deal, 'ledger_target_relations', None)
     if relations is None:
         relations = deal.vi_relations.filter(relation_type='target').select_related('company_profile').prefetch_related('company_profile__financial_statements')
+    # Compare whole snapshots so prior-year and balance-sheet data stay
+    # within the same company profile even when several targets are linked.
+    candidates = []
     for relation in relations:
         result = snapshot(list(relation.company_profile.financial_statements.all()))
         if result:
-            return result
-    return None
+            result['company_name'] = getattr(relation.company_profile, 'name', '')
+            candidates.append(result)
+    return max(candidates, key=lambda item: (
+        not item['is_forecast'], fiscal_period(item['fy'])[0],
+        item['fin_type'] == 'Consolidated', item['revenue_cr'] is not None,
+    ), default=None)

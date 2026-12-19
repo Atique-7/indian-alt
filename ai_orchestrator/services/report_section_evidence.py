@@ -139,6 +139,10 @@ class ICReportSectionEvidenceService:
             ),
         )
         self.source_ids = [str(document.id) for document in self.documents]
+        self.source_hashes = {}
+        for document in self.documents:
+            manifest = getattr(document, "extraction_manifest", None) or {}
+            self.source_hashes[str(document.id)] = manifest.get("content_sha256") or manifest.get("sha256")
         self.document_titles = {str(document.id): document.title for document in self.documents}
         self.document_urls = {
             str(document.id): self._document_source_url(document)
@@ -322,7 +326,12 @@ class ICReportSectionEvidenceService:
                     is_financial_period_label(label)]
                 named_periods = [(r,label) for r,label in periods if re.match(r'^(?:FY|CY|AY)\b|^(?:FY|CY|AY)\d',label,re.I)]
                 from deals.services.financial_snapshot import period_from_headers
-                column_headers = [(r, label) for r, _, label in graph.column_labels.get((sheet, column), []) if r < row and re.search(r'FY|CY|AY|Q[1-4]|H[12]|20\d{2}-\d{2}-\d{2}|actual|forecast|budget', label, re.I)]
+                column_headers = [
+                    (r, label) for r, _, label in graph.column_labels.get((sheet, column), [])
+                    if r < row and (is_financial_period_label(label) or re.search(
+                        r"\b(?:FY|CY|AY|Q[1-4]|H[12]|actual|forecast|budget|projected|annual|year ended|YTD|LTM)",
+                        label, re.I))
+                ]
                 resolved_period = period_from_headers([label for _, label in sorted(column_headers)[-4:]])
                 financial_cells[address] = {"value": value, "row_label": max(metric_labels)[1] if metric_labels else "",
                     "period": max(named_periods or periods)[1] if periods else "", "unit_labels": selected_units,
@@ -339,6 +348,10 @@ class ICReportSectionEvidenceService:
             "url": url,
             "location": location,
             "locator": self._location_details(metadata),
+            "source_hash": metadata.get("source_hash"),
+            "current_source_hash": self.source_hashes.get(source_id),
+            "retrieval_sources": getattr(chunk, "retrieval_sources", []),
+            "lexical_relaxed": getattr(chunk, "lexical_relaxed", False),
             "visible_cells": visible_cells,
             "financial_cells": financial_cells,
             "inline": f"[{label}](<{url}>)" if url else label,
@@ -366,6 +379,12 @@ class ICReportSectionEvidenceService:
             )
         return query
 
+    def _current_source(self, chunk):
+        expected = self.source_hashes.get(str(chunk.source_id))
+        actual = (chunk.metadata or {}).get("source_hash")
+        return (str(chunk.source_id) in self.document_titles and chunk.source_type == "document"
+                and not (actual and expected and actual != expected))
+
     def _fallback_chunks(self) -> list[DocumentChunk]:
         if not self.source_ids:
             return []
@@ -382,13 +401,17 @@ class ICReportSectionEvidenceService:
     @staticmethod
     def _identity(chunk: DocumentChunk) -> str:
         normalized = " ".join(str(chunk.content or "").split()).casefold()
-        return hashlib.sha256(normalized.encode("utf-8")).hexdigest()
+        meta = chunk.metadata or {}
+        location = [str(chunk.source_id), *(meta.get(key) for key in (
+            "source_hash", "page", "sheet_name", "cell_range", "slide", "source_location"
+        ))]
+        return hashlib.sha256(json.dumps([location, normalized], default=str, sort_keys=True).encode()).hexdigest()
 
     def _select(self, candidates: list[DocumentChunk], *, token_budget: int | None = None) -> list[DocumentChunk]:
         eligible = [
             chunk
             for chunk in candidates
-            if chunk.source_type == "document" and str(chunk.source_id) in self.document_titles
+            if self._current_source(chunk)
         ]
         if not eligible:
             return []
@@ -655,6 +678,7 @@ class ICReportSectionEvidenceService:
                 limit=self.candidate_limit,
                 deal_ids=[str(self.deal.id)],
                 source_ids=self.source_ids,
+                source_types=["document"],
                 rerank=False,
             )
         except Exception:
@@ -674,6 +698,7 @@ class ICReportSectionEvidenceService:
                     limit=max(self.min_chunks_per_document * 3, 24),
                     deal_ids=[str(self.deal.id)],
                     source_ids=[source_id],
+                    source_types=["document"],
                     rerank=False,
                 )
             except Exception:
@@ -689,6 +714,14 @@ class ICReportSectionEvidenceService:
             if not candidates:
                 candidates = [chunk for chunk in self._fallback_chunks()
                     if (chunk.metadata or {}).get('chunk_kind') not in {'table_summary', 'claim', 'metric'}]
+
+        candidates = [chunk for chunk in candidates if self._current_source(chunk)]
+        depth = min(len(candidates), max(0, int(getattr(settings, "VDR_REPORT_RERANK_DEPTH", 0))))
+        if depth and self.embedding_service.reranker_model:
+            ranked = self.embedding_service._model_rerank_chunks(candidates[:depth], query=query, limit=depth)
+            if ranked:
+                candidates = ranked + candidates[depth:]
+                strategy += "_reranked"
 
         comparison = None
         if title == 'Industry Overview' or (title == 'Executive Summary' and getattr(self.deal, 'pk', None)):

@@ -1,10 +1,13 @@
 import logging
+import math
 import re
 import time
 from typing import List, Dict, Any, Optional
-from django.db import connection
-from django.contrib.postgres.search import SearchQuery, SearchRank, SearchVector
-from django.db.models import Count, F
+from django.conf import settings
+from django.db import connection, transaction
+from django.contrib.postgres.search import SearchVector
+from django.db.models import Count
+from .lexical_ranking import lexical_candidates
 from django.utils import timezone
 from langchain_text_splitters import RecursiveCharacterTextSplitter
 from ..models import DealRetrievalProfile, DocumentChunk
@@ -63,9 +66,10 @@ class EmbeddingService:
         for attempt in range(2):
             try:
                 val = self.provider.embed(model=self.model_name, text=text, timeout=timeout)
-                if val:
+                if (val and len(val) == DocumentChunk._meta.get_field("embedding").dimensions
+                        and all(math.isfinite(x) for x in val) and any(val)):
                     return val
-                self._last_embedding_error = "Embedding provider returned an empty vector."
+                self._last_embedding_error = "Empty, incompatible or non-finite embedding vector."
             except Exception as e:
                 self._last_embedding_error = str(e)
                 logger.warning("Error generating embedding on attempt %s: %s", attempt + 1, self._last_embedding_error)
@@ -105,7 +109,6 @@ class EmbeddingService:
     def _retrievable_chunk_queryset(self):
         return (
             DocumentChunk.objects.exclude(content="")
-            .exclude(embedding__isnull=True)
             .filter(source_type__in=self.RETRIEVAL_SOURCE_TYPES)
         )
 
@@ -134,6 +137,9 @@ class EmbeddingService:
             f"Source ID: {source_id}" if source_id else "",
             f"Document Type: {document_type}" if document_type else "",
             f"Chunk Kind: {chunk_kind}" if chunk_kind else "",
+            *(f"{key}: {metadata[key]}" for key in (
+                "sheet_name", "cell_range", "page", "section_path", "period", "units", "row_context"
+            ) if metadata.get(key) is not None),
         ]
         return " | ".join(part for part in parts if part)
 
@@ -382,52 +388,43 @@ class EmbeddingService:
         replace_existing: bool = False,
         audit_log=None,
     ) -> int:
-        if not text or len(text.strip()) < 10:
+        chunks = self._chunk_artifact_segment(
+            text=text, base_metadata=metadata or {}, deal=deal, source_type=source_type,
+            source_id=source_id, audit_log=audit_log,
+        )
+        if not chunks:
             return 0
-        if replace_existing:
-            filters = {
-                "source_type": source_type,
-                "source_id": source_id,
-            }
-            if deal is not None:
-                filters["deal"] = deal
-            if audit_log is not None:
-                filters["audit_log"] = audit_log
-            DocumentChunk.objects.filter(**filters).delete()
-        chunks = self.text_splitter.split_text(text)
-        created_chunks = []
-        for i, chunk_text in enumerate(chunks):
-            chunk_metadata = metadata.copy() if metadata else {}
-            chunk_metadata.update({"chunk_index": i, "total_chunks": len(chunks)})
-            search_text = self._contextual_chunk_text(
-                content=chunk_text,
-                deal=deal,
-                source_type=source_type,
-                source_id=source_id,
-                metadata=chunk_metadata,
-            )
-            embedding = self._get_embedding(search_text)
-            if not embedding:
-                continue
-            doc_chunk = DocumentChunk(
-                deal=deal,
-                audit_log=audit_log,
-                source_type=source_type,
-                source_id=source_id,
-                content=chunk_text,
-                search_text=search_text,
-                embedding=embedding,
-                embedding_model=self.model_name,
-                embedding_dimensions=self._embedding_dimensions(embedding),
-                indexed_at=timezone.now(),
-                metadata=chunk_metadata,
-            )
-            created_chunks.append(doc_chunk)
-        if created_chunks:
-            DocumentChunk.objects.bulk_create(created_chunks)
-            self._refresh_search_vectors(created_chunks)
-            return len(created_chunks)
-        return 0
+        with transaction.atomic():
+            previous = None
+            if replace_existing:
+                if deal is not None:
+                    Deal.objects.select_for_update().only("pk").get(pk=deal.pk)
+                previous = DocumentChunk.objects.filter(
+                    source_type=source_type, source_id=source_id, deal=deal, audit_log=audit_log,
+                )
+            embedded = self._write_chunks(chunks, previous)
+            return embedded if embedded == len(chunks) else 0
+
+    def _write_chunks(self, chunks, previous=None):
+        """Called inside the source lock. Readers see the prior or the complete text set."""
+        if not chunks:
+            return 0
+        if previous is not None:
+            # Reuse only identical inputs from the same model on a failed retry.
+            missing = [chunk for chunk in chunks if chunk.embedding is None]
+            if missing:
+                vectors = dict(previous.filter(
+                    embedding_model=self.model_name, embedding__isnull=False,
+                ).values_list("search_text", "embedding"))
+                for chunk in missing:
+                    vector = vectors.get(chunk.search_text)
+                    if vector is not None:
+                        chunk.embedding = vector
+                        chunk.embedding_dimensions = len(vector)
+            previous.delete()
+        DocumentChunk.objects.bulk_create(chunks)
+        self._refresh_search_vectors(chunks)
+        return sum(chunk.embedding is not None for chunk in chunks)
 
     def _chunk_artifact_segment(
         self,
@@ -439,9 +436,12 @@ class EmbeddingService:
         source_id: str,
         audit_log=None,
     ) -> list[DocumentChunk]:
-        if not text or len(text.strip()) < 10:
+        structured = base_metadata.get("chunk_kind") == "spreadsheet_cells"
+        if not text or not text.strip() or (len(text.strip()) < 10 and not structured):
             return []
-        split_texts = self.text_splitter.split_text(text)
+        # Spreadsheet bands are already bounded at cell boundaries. Never cut a
+        # formula in half or detach an address from its cached value.
+        split_texts = [text] if structured else self.text_splitter.split_text(text)
         total_chunks = len(split_texts)
         created: list[DocumentChunk] = []
         for i, chunk_text in enumerate(split_texts):
@@ -455,8 +455,8 @@ class EmbeddingService:
                 metadata=chunk_metadata,
             )
             embedding = self._get_embedding(search_text)
-            if not embedding:
-                continue
+            if not embedding or len(embedding) != DocumentChunk._meta.get_field("embedding").dimensions:
+                embedding = None
             created.append(
                 DocumentChunk(
                     deal=deal,
@@ -490,7 +490,10 @@ class EmbeddingService:
         chunk_kind = metadata.get("chunk_kind")
         if numeric_query:
             priorities = {
-                "metric": 0,
+                "spreadsheet_cells": 0,
+                "spreadsheet_financial_statement_row": 0,
+                "structured_range": 0,
+                "metric": 1,
                 "table_summary": 1,
                 "risk": 2,
                 "claim": 3,
@@ -512,29 +515,55 @@ class EmbeddingService:
             if reranked:
                 return reranked
 
-        numeric_query = self._is_numeric_query(query)
+        return self._fallback_rank(chunks, query, limit)
 
-        def sort_key(chunk: DocumentChunk):
-            distance = getattr(chunk, "distance", 0)
-            return (self._chunk_kind_priority(chunk, numeric_query=numeric_query), distance)
+    @classmethod
+    def _fallback_rank(cls, chunks, query, limit):
+        numeric = cls._is_numeric_query(query)
 
-        ordered = sorted(chunks, key=sort_key)
-        deduped: list[DocumentChunk] = []
-        seen: set[tuple[str, str, int]] = set()
-        for chunk in ordered:
-            metadata = chunk.metadata or {}
-            identity = (
-                str(chunk.source_id),
-                str(metadata.get("chunk_kind")),
-                int(metadata.get("chunk_index", 0) or 0),
-            )
-            if identity in seen:
-                continue
-            seen.add(identity)
-            deduped.append(chunk)
-            if len(deduped) >= limit:
-                break
-        return deduped
+        def order(chunk):
+            priority = cls._chunk_kind_priority(chunk, numeric_query=numeric)
+            score = getattr(chunk, "retrieval_rrf_score", None)
+            if isinstance(score, (int, float)):
+                return 0, -score, priority
+            distance = getattr(chunk, "distance", None)
+            return 1, priority, distance if isinstance(distance, (float, int)) else math.inf
+
+        return cls._distinct_chunks(sorted(chunks, key=order), limit)
+
+    @staticmethod
+    def _distinct_chunks(chunks, limit):
+        # Local chunk indices restart for every artifact family. Only collapse
+        # repeat appearances of the same persisted row during ranking.
+        seen = set()
+        selected = []
+        for chunk in chunks:
+            key = getattr(chunk, "id", None) or id(chunk)
+            if key not in seen:
+                seen.add(key)
+                selected.append(chunk)
+        return selected[:max(0, limit)]
+
+    @staticmethod
+    def validated_scores(results, count):
+        """Reject incomplete batches instead of silently dropping evidence."""
+        scores = {}
+        for item in results or []:
+            if not isinstance(item, dict):
+                return None
+            index, score = item.get("index"), item.get("score")
+            if type(index) is not int or not 0 <= index < count or index in scores:
+                return None
+            if type(score) not in (int, float) or not math.isfinite(score):
+                return None
+            scores[index] = float(score)
+        return scores if len(scores) == count else None
+
+    @classmethod
+    def order_by_scores(cls, chunks, scores, limit):
+        for index, chunk in enumerate(chunks):
+            chunk.rerank_score = scores[index]
+        return cls._distinct_chunks(sorted(chunks, key=lambda c: -c.rerank_score), limit)
 
     def _candidate_fetch_limit(self, limit: int) -> int:
         safe_limit = max(int(limit or 0), 1)
@@ -547,41 +576,17 @@ class EmbeddingService:
             results = self.reranker.rerank(
                 model=self.reranker_model,
                 query=query,
-                documents=[chunk.content for chunk in chunks],
+                documents=[getattr(chunk, "search_text", None) or chunk.content for chunk in chunks],
             )
         except Exception as exc:
             logger.warning("Reranker failed, falling back to heuristic ordering: %s", exc)
             return []
 
-        if not results:
+        scores = self.validated_scores(results, len(chunks))
+        if scores is None:
+            logger.warning("Incomplete or invalid reranker batch, retaining retrieval candidates")
             return []
-
-        scored = []
-        for item in results:
-            index = item.get("index")
-            if index is None or index < 0 or index >= len(chunks):
-                continue
-            chunk = chunks[index]
-            setattr(chunk, "rerank_score", item.get("score"))
-            scored.append((float(item.get("score") or 0.0), chunk))
-
-        scored.sort(key=lambda pair: pair[0], reverse=True)
-        deduped: list[DocumentChunk] = []
-        seen: set[tuple[str, str, int]] = set()
-        for _, chunk in scored:
-            metadata = chunk.metadata or {}
-            identity = (
-                str(chunk.source_id),
-                str(metadata.get("chunk_kind")),
-                int(metadata.get("chunk_index", 0) or 0),
-            )
-            if identity in seen:
-                continue
-            seen.add(identity)
-            deduped.append(chunk)
-            if len(deduped) >= limit:
-                break
-        return deduped
+        return self.order_by_scores(chunks, scores, limit)
 
     def vectorize_email(self, email: Email) -> bool:
         if not email.extracted_text or not email.deal: return False
@@ -692,110 +697,75 @@ class EmbeddingService:
         if DocumentArtifactService.artifact_status(artifact) == DocumentArtifactService.STATUS_MISSING:
             return False
 
-        DocumentChunk.objects.filter(
-            deal=doc.deal,
-            source_type='document',
-            source_id=str(doc.id),
-        ).delete()
-
-        embedding_chunks = DocumentArtifactService.build_embedding_chunks(doc)
-        created_chunks: list[DocumentChunk] = []
-        for family_index, chunk_payload in enumerate(embedding_chunks):
-            family_metadata = dict(chunk_payload.get("metadata") or {})
-            family_metadata.update(
-                {
-                    "title": doc.title,
-                    "type": doc.document_type,
-                    "document_id": str(doc.id),
-                    "family_index": family_index,
-                }
-            )
-            created_chunks.extend(
-                self._chunk_artifact_segment(
-                    text=chunk_payload.get("text") or "",
-                    base_metadata=family_metadata,
-                    deal=doc.deal,
-                    source_type='document',
-                    source_id=str(doc.id),
-                )
-            )
-
-        if created_chunks:
-            DocumentChunk.objects.bulk_create(created_chunks)
-            self._refresh_search_vectors(created_chunks)
-        created_count = len(created_chunks)
-        if created_count:
-            doc.is_indexed = True
-            doc.chunking_status = "chunked"
-            doc.last_chunked_at = timezone.now()
-            doc.save(update_fields=['is_indexed', 'chunking_status', 'last_chunked_at'])
+        success = self._index_document(doc, analysis=False)
+        if success:
             self.refresh_deal_profile(doc.deal)
-        else:
-            doc.is_indexed = False
-            doc.chunking_status = "failed"
-            doc.save(update_fields=['is_indexed', 'chunking_status'])
-        return bool(created_count)
+        return success
 
     def vectorize_analysis_document(self, doc: FolderAnalysisDocument) -> bool:
-        """Vectorizes a persisted pre-deal analysis document against its audit log."""
         if not isinstance(doc, FolderAnalysisDocument):
             return False
         artifact = DocumentArtifactService.artifact_from_analysis_document(doc)
         if DocumentArtifactService.artifact_status(artifact) == DocumentArtifactService.STATUS_MISSING:
             return False
+        return self._index_document(doc, analysis=True)
 
-        DocumentChunk.objects.filter(
-            audit_log=doc.audit_log,
-            source_type='analysis_document',
-            source_id=str(doc.id),
-        ).delete()
-
-        embedding_chunks = DocumentArtifactService.build_embedding_chunks(doc)
-        created_chunks: list[DocumentChunk] = []
-        for family_index, chunk_payload in enumerate(embedding_chunks):
-            family_metadata = dict(chunk_payload.get("metadata") or {})
-            family_metadata.update(
-                {
-                    "title": doc.file_name,
-                    "type": doc.document_type,
-                    "analysis_document_id": str(doc.id),
-                    "source_file_id": doc.source_file_id,
-                    "audit_log_id": str(doc.audit_log_id),
-                    "family_index": family_index,
-                }
-            )
-            created_chunks.extend(
-                self._chunk_artifact_segment(
-                    text=chunk_payload.get("text") or "",
-                    base_metadata=family_metadata,
-                    deal=None,
-                    audit_log=doc.audit_log,
-                    source_type='analysis_document',
-                    source_id=str(doc.id),
-                )
-            )
-
-        if created_chunks:
-            DocumentChunk.objects.bulk_create(created_chunks)
-            self._refresh_search_vectors(created_chunks)
-        created_count = len(created_chunks)
-        if created_count:
-            doc.is_indexed = True
-            doc.chunk_count = created_count
-            doc.chunking_status = "chunked"
-            doc.last_chunked_at = timezone.now()
-            doc.save(update_fields=['is_indexed', 'chunk_count', 'chunking_status', 'last_chunked_at'])
+    def _index_document(self, doc, *, analysis):
+        source_type = "analysis_document" if analysis else "document"
+        owner = {"audit_log": doc.audit_log} if analysis else {"deal": doc.deal}
+        source = {"source_type": source_type, "source_id": str(doc.id), **owner}
+        manifest = doc.extraction_manifest or {}
+        common = {
+            "title": doc.file_name if analysis else doc.title,
+            "type": doc.document_type,
+            "source_hash": manifest.get("content_sha256") or manifest.get("sha256"),
+        }
+        if analysis:
+            common.update(analysis_document_id=str(doc.id), source_file_id=doc.source_file_id,
+                          audit_log_id=str(doc.audit_log_id))
         else:
-            doc.is_indexed = False
-            doc.chunk_count = 0
-            doc.chunking_status = "failed"
-            doc.save(update_fields=['is_indexed', 'chunk_count', 'chunking_status'])
-        return bool(created_count)
+            common["document_id"] = str(doc.id)
+        chunks = []
+        for index, payload in enumerate(DocumentArtifactService.build_embedding_chunks(doc)):
+            metadata = {**(payload.get("metadata") or {}), **common, "family_index": index}
+            chunks.extend(self._chunk_artifact_segment(
+                text=payload.get("text") or "", base_metadata=metadata,
+                deal=None if analysis else doc.deal, audit_log=doc.audit_log if analysis else None,
+                source_type=source_type, source_id=str(doc.id),
+            ))
+        # Never hold a row lock during inference. Reject work for a superseded file.
+        with transaction.atomic():
+            current = type(doc).objects.select_for_update().get(pk=doc.pk)
+            fields = ["extraction_manifest", "normalized_text", "evidence_json", "document_type",
+                      "key_metrics_json", "source_map_json", "table_json", "last_transcribed_at"]
+            fields += (["audit_log_id", "source_file_id", "file_name", "raw_extracted_text"]
+                       if analysis else ["deal_id", "onedrive_id", "title", "extracted_text"])
+            if any(getattr(current, key) != getattr(doc, key) for key in fields):
+                self._last_embedding_error = "Source changed during indexing. Retry the current version."
+                return False
+            if not chunks:
+                self._last_embedding_error = "No usable chunks produced. Previous index retained."
+                return False
+            count = self._write_chunks(chunks, DocumentChunk.objects.filter(**source))
+            doc.is_indexed = count == len(chunks)
+            doc.chunking_status = "chunked" if doc.is_indexed else "failed"
+            updates = ["is_indexed", "chunking_status"]
+            if doc.is_indexed:
+                doc.last_chunked_at = timezone.now()
+                updates.append("last_chunked_at")
+            else:
+                self._last_embedding_error = f"Lexical index ready. {len(chunks)-count}/{len(chunks)} embeddings missing."
+                logger.warning("%s %s", doc.pk, self._last_embedding_error)
+            if analysis:
+                doc.chunk_count = len(chunks)
+                updates.append("chunk_count")
+            doc.save(update_fields=updates)
+        return doc.is_indexed
 
     def search_similar_chunks(self, query: str, deal: Deal, limit: int = 5) -> List[DocumentChunk]:
         """Hybrid dense vector + PostgreSQL full-text search for one deal."""
         normalized_query = self._normalize_query_text(query)
-        if not normalized_query:
+        if not normalized_query or limit <= 0:
             return []
         candidates = self._hybrid_chunk_candidates(
             normalized_query,
@@ -817,7 +787,7 @@ class EmbeddingService:
     ) -> List[DocumentChunk]:
         """Global hybrid search, with optional cross-encoder reranking."""
         normalized_query = self._normalize_query_text(query)
-        if not normalized_query:
+        if not normalized_query or limit <= 0:
             return []
         candidates = self._hybrid_chunk_candidates(
             normalized_query,
@@ -845,6 +815,9 @@ class EmbeddingService:
     ) -> List[DocumentChunk]:
         from pgvector.django import CosineDistance
 
+        # None means unrestricted. An empty allowlist must never broaden a search.
+        if any(scope is not None and not scope for scope in (deal_ids, source_ids, source_types)):
+            return []
         fetch_limit = max(1, int(fetch_limit_override)) if fetch_limit_override else self._candidate_fetch_limit(limit)
         # Ranking happens in PostgreSQL. Do not send 1024-dimensional source
         # vectors or tsvectors back to the worker for every candidate.
@@ -862,20 +835,22 @@ class EmbeddingService:
 
         dense_candidates: list[DocumentChunk] = []
         query_embedding = self._get_embedding(normalized_query)
-        if query_embedding:
+        if query_embedding and len(query_embedding) == DocumentChunk._meta.get_field("embedding").dimensions:
+            dense = queryset.filter(embedding__isnull=False)
+            if getattr(self, "model_name", None):
+                dense = dense.filter(embedding_model=self.model_name)
             dense_candidates = list(
-                queryset.annotate(distance=CosineDistance('embedding', query_embedding))
+                dense.annotate(distance=CosineDistance('embedding', query_embedding))
                 .order_by('distance')[:fetch_limit]
             )
 
-        search_query = SearchQuery(normalized_query, config="english", search_type="websearch")
-        sparse_candidates = list(
-            queryset
-            .annotate(search_rank=SearchRank(F("search_vector"), search_query))
-            .filter(search_vector=search_query)
-            .order_by("-search_rank")[:fetch_limit]
+        sparse_candidates = lexical_candidates(
+            queryset, normalized_query, fetch_limit,
+            use_bm25=(getattr(settings, "RAG_BM25_ENABLED", False) or (
+                not dense_candidates and bool(deal_ids or source_ids)
+                and getattr(settings, "RAG_LEXICAL_RESCUE", True)
+            )),
         )
-
         return self._rrf_merge_chunks(dense_candidates, sparse_candidates, limit=fetch_limit)
 
     @staticmethod
@@ -898,6 +873,7 @@ class EmbeddingService:
                     setattr(item["chunk"], "distance", getattr(chunk, "distance"))
                 if source == "sparse" and hasattr(chunk, "search_rank"):
                     setattr(item["chunk"], "search_rank", getattr(chunk, "search_rank"))
+                    item["chunk"].lexical_relaxed = getattr(chunk, "lexical_relaxed", False)
 
         add_ranked(dense_chunks, "dense")
         add_ranked(sparse_chunks, "sparse")
@@ -927,11 +903,11 @@ class EmbeddingService:
         from pgvector.django import CosineDistance
         query_embedding = self._get_embedding(normalized_query)
         if not query_embedding:
-            return list(queryset.order_by("-created_at")[:limit])
+            return []
 
         profiles = list(
             DealRetrievalProfile.objects.select_related("deal")
-            .filter(deal__in=queryset)
+            .filter(deal__in=queryset, embedding_model=self.model_name, embedding__isnull=False)
             .annotate(distance=CosineDistance("embedding", query_embedding))
             .order_by("distance")[: limit * 2]
         )
@@ -946,6 +922,4 @@ class EmbeddingService:
             seen.add(deal_id)
             if len(ordered) >= limit:
                 break
-        if ordered:
-            return ordered
-        return list(queryset.order_by("-created_at")[:limit])
+        return ordered

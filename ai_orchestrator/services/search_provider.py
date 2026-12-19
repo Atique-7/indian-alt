@@ -249,6 +249,11 @@ class SearXNGProviderService:
                     results=cached, attempts=attempts, cache_hit=True,
                 )
                 return cached
+        sites = re.findall(r"(?i)(?:^|\s)(-?)site:([\w.-]+)(?=\s|$)", query)
+        pdf_only = re.search(r"(?i)(?:^|\s)filetype:pdf(?=\s|$)", query)
+        if re.search(r"(?:^|\s)OR(?:\s|$)", query):
+            # A constraint may belong to only one branch of a boolean query.
+            sites, pdf_only = [], False
         for engine in engine_order:
             params = {"q": query, "format": "json", "language": self.language}
             if time_range in {"day", "month", "year"}:
@@ -268,7 +273,13 @@ class SearXNGProviderService:
                 )
                 response.raise_for_status()
                 payload = response.json() or {}
-                raw_results = payload.get("results", [])[: max(0, num_results)]
+                raw_results = payload.get("results") or []
+                if pdf_only:
+                    raw_results = [item for item in raw_results if self._is_pdf_result(item)]
+                if sites:
+                    raw_results = [item for item in raw_results if isinstance(item, dict)
+                                   and self._matches_sites(item.get("url"), sites)]
+                raw_results = raw_results[:max(0, num_results)]
                 attempts.append({
                     "engine": engine or "default",
                     "status_code": response.status_code,
@@ -293,44 +304,6 @@ class SearXNGProviderService:
                     "fallback_without_time_range": False,
                 })
                 logger.warning("SearXNG engine %s failed for %r: %s", engine or "default", query, exc)
-
-        # Fallback: if time-bounded search yielded 0 results, retry without time constraint
-        if not raw_results and time_range in {"day", "month", "year"}:
-            logger.info("Time-range %r yielded no results for %r; retrying without time constraint.", time_range, query)
-            for engine in engine_order:
-                params = {"q": query, "format": "json", "language": self.language}
-                if engine:
-                    params["engines"] = engine
-                try:
-                    logger.info("Querying SearXNG at %s (fallback without time_range) with engine %s for: %s", self.base_url, engine or "default", query)
-                    response = requests.get(
-                        f"{self.base_url}/search",
-                        params=params,
-                        headers={
-                            "X-Real-IP": "127.0.0.1",
-                            "X-Forwarded-For": "127.0.0.1",
-                        },
-                        timeout=self.timeout,
-                    )
-                    response.raise_for_status()
-                    payload = response.json() or {}
-                    raw_results = payload.get("results", [])[: max(0, num_results)]
-                    attempts.append({
-                        "engine": engine or "default",
-                        "status_code": response.status_code,
-                        "result_count": len(raw_results),
-                        "fallback_without_time_range": True,
-                    })
-                    if raw_results:
-                        break
-                except Exception as exc:
-                    had_error = True
-                    attempts.append({
-                        "engine": engine or "default",
-                        "error": str(exc)[:500],
-                        "fallback_without_time_range": True,
-                    })
-                    logger.warning("SearXNG fallback engine %s failed for %r: %s", engine or "default", query, exc)
 
         results: list[dict[str, Any]] = []
         for item in raw_results:
@@ -373,6 +346,32 @@ class SearXNGProviderService:
         )
         return results
 
+    @staticmethod
+    def _is_pdf_result(item):
+        if not isinstance(item, dict):
+            return False
+        try:
+            path = urlparse(str(item.get("url") or "")).path
+        except ValueError:
+            return False
+        mime = str(item.get("mime_type") or "").partition(";")[0].strip()
+        return path.casefold().endswith(".pdf") or mime.casefold() == "application/pdf"
+
+    @staticmethod
+    def _matches_sites(url, sites):
+        try:
+            host = (urlparse(str(url)).hostname or "").rstrip(".").casefold()
+        except ValueError:
+            return False
+        if not host:
+            return False
+        for excluded, domain in sites:
+            domain = domain.rstrip(".").casefold()
+            matches = host == domain or host.endswith("." + domain)
+            if matches == bool(excluded):
+                return False
+        return True
+
     def _cache_key(self, query: str, num_results: int, engine_order: list[str | None]) -> str:
         material = "|".join([
             self.base_url,
@@ -381,7 +380,7 @@ class SearXNGProviderService:
             ",".join(str(engine or "default") for engine in engine_order),
             query.casefold(),
         ])
-        return f"searxng:search:{hashlib.sha256(material.encode('utf-8')).hexdigest()}"
+        return f"searxng:search:v2:{hashlib.sha256(material.encode('utf-8')).hexdigest()}"
 
     @staticmethod
     def sanitize_query(value: Any, *, max_length: int = 320) -> str:
