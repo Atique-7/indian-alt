@@ -265,20 +265,20 @@ def _parse_screener_section_table(soup: BeautifulSoup, section_id: str) -> list[
     if len(rows) < 2:
         return []
     headers = rows[0][1:]
-    period_rows = [
-        {"period": header, "fy": _fy_from_period(header), "source": "Screener"}
-        for header in headers
-        if header
-    ]
+    period_rows = {
+        index: {"period": header, "fy": _fy_from_period(header), "source": "Screener"}
+        for index, header in enumerate(headers, 1) if header
+    }
     for row in rows[1:]:
         if len(row) < 2:
             continue
         key = _metric_key(row[0])
         if not key:
             continue
-        for index, value in enumerate(row[1:len(period_rows) + 1]):
-            period_rows[index][key] = _number_from_value(value)
-    return period_rows
+        for index, values in period_rows.items():
+            if index < len(row):
+                values[key] = _number_from_value(row[index])
+    return list(period_rows.values())
 
 
 def _parse_screener_peers(soup: BeautifulSoup) -> list[dict[str, Any]]:
@@ -345,8 +345,8 @@ def _normalize_trading_comps(payload: dict[str, Any], *, company_name: str) -> d
     if ebitda is None:
         ebitda = _first_present(latest_pl, ["operating_profit", "ebitda"])
         ebitda_num = _number_from_value(ebitda)
-    if ev_num is None:
-        ev_num = market_cap_num
+    if ev_num is None and market_cap_num is not None and net_debt_num is not None:
+        ev_num = market_cap_num + net_debt_num
     if ev_sales is None and ev_num is not None and sales_num:
         ev_sales = ev_num / sales_num
     if ev_ebitda is None and ev_num is not None and ebitda_num:
@@ -378,25 +378,23 @@ def _apply_trading_comps_to_financial_row(row: dict[str, Any], trading_comps: di
 
     ev = _number_from_value(trading_comps.get("ev"))
     equity_value = _number_from_value(trading_comps.get("equity_value"))
-    if ev is None:
-        ev = equity_value
-    sales = _number_from_value(row.get("sales")) or _number_from_value(trading_comps.get("sales"))
-    ebitda = _number_from_value(row.get("operating_profit")) or _number_from_value(row.get("ebitda")) or _number_from_value(trading_comps.get("ebitda"))
+    sales = _number_from_value(_first_present(row, ["sales", "revenue"]))
+    ebitda = _number_from_value(_first_present(row, ["operating_profit", "ebitda"]))
 
     data.update({
         "date": trading_comps.get("date"),
         "company": trading_comps.get("company"),
         "investor": trading_comps.get("investor"),
-        "fy_comps": trading_comps.get("fy"),
+        "fy_comps": row.get("fy") or row.get("period"),
         "gross_margin": trading_comps.get("gross_margin"),
         "ebitda_margin": trading_comps.get("ebitda_margin"),
         "net_debt": trading_comps.get("net_debt"),
         "equity_value": equity_value,
         "ev": ev,
         "sales": sales,
-        "ev_sales": (ev / sales) if ev is not None and sales else _number_from_value(trading_comps.get("ev_sales")),
+        "ev_sales": ev / sales if ev is not None and sales is not None and sales > 0 else None,
         "ebitda": ebitda,
-        "ev_ebitda": (ev / ebitda) if ev is not None and ebitda else _number_from_value(trading_comps.get("ev_ebitda")),
+        "ev_ebitda": ev / ebitda if ev is not None and ebitda is not None and ebitda > 0 else None,
     })
     return data
 
@@ -650,6 +648,9 @@ class ScreenerCompanyService:
         # A grounded URL is the cheapest and most precise path. A ticker-derived
         # URL remains deterministic and requires no SearXNG request.
         if supplied_url:
+            url_symbol = _extract_ticker_from_url(supplied_url)
+            if ticker and url_symbol != _clean_text(ticker, max_length=40).upper():
+                raise ValueError("The Screener link and selected ticker refer to different companies.")
             attempted_urls.add(supplied_url)
             direct = self.fetch_screener_direct_snapshot(
                 ticker=ticker,
@@ -667,6 +668,17 @@ class ScreenerCompanyService:
             direct = self.fetch_screener_direct_snapshot(ticker=ticker)
             if direct.get("is_listed"):
                 return direct
+
+        if not ticker and not supplied_url:
+            match = self.search_company(company_name)
+            matched_symbol = match.get("ticker")
+            allowed_names = {_company_match_key(company_name)}
+            allowed_names.update(_company_match_key(alias) for alias in
+                                 _SCREENER_SEARCH_ALIASES.get(_company_match_key(company_name), ()))
+            if matched_symbol and _company_match_key(match.get("company_name")) in allowed_names:
+                direct = self.fetch_screener_direct_snapshot(ticker=matched_symbol)
+                if direct.get("is_listed") and _company_match_key(direct.get("company_name")) in allowed_names:
+                    return direct
 
         # Search is intentionally last: use it only when neither deterministic
         # direct-fetch route produced a parseable listed-company snapshot.
@@ -686,6 +698,8 @@ class ScreenerCompanyService:
             else {}
         )
         if direct.get("is_listed"):
+            if not ticker and not supplied_url and _company_match_key(direct.get("company_name")) not in allowed_names:
+                raise ValueError("The returned Screener company name differs from the requested company. Select its ticker.")
             for key in ("ticker", "exchange", "industry", "sector", "website"):
                 if not direct.get(key) and resolved.get(key):
                     direct[key] = resolved.get(key)
@@ -736,7 +750,7 @@ class ScreenerCompanyService:
             for hit in raw_hits:
                 hit_url = _normalize_screener_url(hit.get("url"))
                 hit_ticker = _extract_ticker_from_url(hit_url)
-                if hit_url and hit_ticker:
+                if hit_url and hit_ticker and (not ticker_key or hit_ticker == ticker_key):
                     payload = {
                         "is_listed": True,
                         "company_name": company_name,
@@ -828,6 +842,10 @@ class ScreenerCompanyService:
             except Exception as exc:
                 logger.warning("Direct Screener fetch failed for %s: %s", candidate_url, exc)
                 continue
+            final_url = _normalize_screener_url(response.url)
+            if not final_url or _extract_ticker_from_url(final_url) != _extract_ticker_from_url(candidate_url):
+                logger.warning("Screener returned a different company page for %s", candidate_url)
+                continue
             soup = BeautifulSoup(response.text or "", "lxml")
             endpoint_peers = self.fetch_screener_peers(
                 warehouse_id=_extract_warehouse_id(soup),
@@ -881,7 +899,7 @@ class ScreenerCompanyService:
         ratios = _extract_top_ratios(html)
         peers = endpoint_peers or _parse_screener_peers(soup)
         company_name = _extract_company_name(soup, fallback_ticker)
-        ticker_value = _clean_text(fallback_ticker or _extract_ticker_from_url(url), max_length=40).upper()
+        ticker_value = _clean_text(_extract_ticker_from_url(url) or fallback_ticker, max_length=40).upper()
         current_peer = _select_current_peer(peers, company_name=company_name, ticker=ticker_value)
         market_cap = current_peer.get("mar_cap_rs_cr")
         if market_cap is None:
@@ -912,17 +930,18 @@ class ScreenerCompanyService:
             "investor": None,
             "fy": latest_pl.get("fy"),
             "equity_value": market_cap_num,
-            "ev": market_cap_num,
+            "ev": None,
             "sales": sales_num,
-            "ev_sales": (market_cap_num / sales_num) if market_cap_num is not None and sales_num else None,
+            "ev_sales": None,
             "ebitda": ebitda_num,
-            "ev_ebitda": (market_cap_num / ebitda_num) if market_cap_num is not None and ebitda_num else None,
+            "ev_ebitda": None,
             "source": "Screener direct",
         }
         return {
             "is_listed": bool(market_cap or profit_loss or peers),
             "company_name": company_name,
             "registered_name": company_name,
+            "statement_basis": "Consolidated" if url.rstrip("/").endswith("/consolidated") else "Standalone",
             "ticker": ticker_value,
             "exchange": "",
             "screener_url": url,
@@ -1047,8 +1066,11 @@ class ScreenerCompanyService:
                 **defaults,
             )
 
-        VentureIntelligenceFinancialStatement.objects.filter(
-            company_profile=profile,
+        # Replace only rows previously owned by Screener. Another provider or
+        # a reviewed internal snapshot can occupy the same period and basis.
+        statements = VentureIntelligenceFinancialStatement.objects.filter(company_profile=profile)
+        statements.filter(
+            data_source="screener",
             statement_type__in=[
                 VentureIntelligenceStatementType.PROFIT_LOSS,
                 VentureIntelligenceStatementType.BALANCE_SHEET,
@@ -1058,45 +1080,26 @@ class ScreenerCompanyService:
             ],
         ).delete()
         trading_comps = (snapshot.get("snapshot") or {}).get("trading_comps") or {}
-        for row in snapshot["profit_loss"]:
-            data = _apply_trading_comps_to_financial_row(row, trading_comps)
-            VentureIntelligenceFinancialStatement.objects.create(
-                company_profile=profile,
-                statement_type=VentureIntelligenceStatementType.PROFIT_LOSS,
-                fy=str(row.get("fy") or row.get("year") or "N/A")[:20],
-                fin_type="Consolidated",
-                data=data,
-                data_source="screener",
-            )
-        for row in snapshot["balance_sheet"]:
-            VentureIntelligenceFinancialStatement.objects.create(
-                company_profile=profile,
-                statement_type=VentureIntelligenceStatementType.BALANCE_SHEET,
-                fy=str(row.get("fy") or row.get("year") or "N/A")[:20],
-                fin_type="Consolidated",
-                data={**row, "source": row.get("source") or "Screener"},
-                data_source="screener",
-            )
-        for row in snapshot["cash_flow"]:
-            VentureIntelligenceFinancialStatement.objects.create(
-                company_profile=profile,
-                statement_type=VentureIntelligenceStatementType.CASH_FLOW,
-                fy=str(row.get("fy") or row.get("year") or "N/A")[:20],
-                fin_type="Consolidated",
-                data={**row, "source": row.get("source") or "Screener"},
-                data_source="screener",
-            )
-        for row in snapshot["quarterly_financials"]:
-            VentureIntelligenceFinancialStatement.objects.create(
-                company_profile=profile,
-                statement_type=VentureIntelligenceStatementType.SCREENER_QUARTERLY,
-                fy=str(row.get("fy") or row.get("quarter") or "N/A")[:20],
-                fin_type="Screener",
-                data=row,
-                data_source="screener",
-            )
+        basis = snapshot["raw"].get("statement_basis") or "Consolidated"
+        for statement_type, rows in (
+            (VentureIntelligenceStatementType.PROFIT_LOSS, snapshot["profit_loss"]),
+            (VentureIntelligenceStatementType.BALANCE_SHEET, snapshot["balance_sheet"]),
+            (VentureIntelligenceStatementType.CASH_FLOW, snapshot["cash_flow"]),
+            (VentureIntelligenceStatementType.SCREENER_QUARTERLY, snapshot["quarterly_financials"]),
+        ):
+            for row in rows:
+                data = {**row, "source": row.get("source") or "Screener"}
+                if statement_type == VentureIntelligenceStatementType.PROFIT_LOSS:
+                    data = _apply_trading_comps_to_financial_row(row, trading_comps)
+                statements.get_or_create(
+                    company_profile=profile,
+                    statement_type=statement_type,
+                    fy=str(row.get("fy") or row.get("year") or row.get("quarter") or "N/A")[:20],
+                    fin_type=basis,
+                    defaults={"data": data, "data_source": "screener"},
+                )
 
-        VentureIntelligenceCompanyRelation.objects.update_or_create(
+        VentureIntelligenceCompanyRelation.objects.get_or_create(
             deal=deal,
             company_profile=profile,
             defaults={

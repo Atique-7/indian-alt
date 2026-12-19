@@ -223,6 +223,11 @@ class ContactViewSet(ErrorHandlingMixin, viewsets.ModelViewSet):
                 status=status.HTTP_400_BAD_REQUEST,
             )
 
+        if audit.status == 'FAILED':
+            return Response(
+                {'detail': audit.error_message, 'audit_log': str(audit.id)},
+                status=status.HTTP_503_SERVICE_UNAVAILABLE,
+            )
         if suggestion is None:
             return Response({
                 'detail': 'No credible workplace suggestion was found.',

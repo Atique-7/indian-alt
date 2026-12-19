@@ -218,6 +218,17 @@ class IndustryViewSetTests(TestCase):
         self.assertEqual(provenance.previous_value, "Cold Chain")
         self.assertEqual(provenance.value, "Fintech")
 
+    @patch("ai_orchestrator.services.search_provider.SearXNGProviderService")
+    def test_failed_industry_search_preserves_saved_results(self, provider):
+        from industry_knowledge.models import Industry, IndustryNewsArticle
+        industry = Industry.objects.create(name="Failure fixture")
+        IndustryNewsArticle.objects.create(industry=industry, title="Saved publication", url="https://example.test/a")
+        provider.return_value.last_status = "planning_failed"
+        provider.return_value.search_results.return_value = []
+        response = self.client.post(f"/api/industry-knowledge/industries/{industry.id}/pull-news/")
+        self.assertEqual(response.status_code, 503)
+        self.assertEqual(industry.news_articles.count(), 1)
+
     @patch("ai_orchestrator.services.search_provider.SearXNGProviderService.search_results")
     def test_pull_industry_news(self, mock_search):
         mock_search.return_value = [{

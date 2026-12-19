@@ -360,6 +360,15 @@ class WorkplaceVerificationAPITests(TestCase):
             f'{suggestion.id}/review/'
         )
 
+    @patch('contacts.services.workplace_verification.SearXNGProviderService')
+    def test_planner_failure_is_visible_in_workplace_verification(self, provider):
+        provider.return_value.last_status = "planning_failed"
+        provider.return_value.search_many.return_value = []
+        response = self.client.post(self._verification_url())
+        self.assertEqual(response.status_code, 503)
+        self.assertIn("planner", response.data["detail"])
+        self.assertFalse(self.contact.workplace_verifications.exists())
+
     @patch('contacts.services.workplace_verification.SearXNGProviderService.search_many')
     def test_verification_creates_evidence_without_mutating_contact(self, search_many):
         search_many.return_value = [{

@@ -148,6 +148,25 @@ class ResearchDiscoveryServiceTests(SimpleTestCase):
         self.assertEqual(item["publication_date"], "2026-05-10")
         self.assertIn("Logistics", item["reason"])
 
+    def test_planner_failure_is_reported_instead_of_returning_empty_results(self):
+        self.search.last_status = "planning_failed"
+        self.search.search_many.return_value = []
+        deal = Deal(title="Example", sector="Cold chain")
+        with self.assertRaisesMessage(RuntimeError, "No publisher search ran"):
+            self.service.discover(deal=deal)
+
+    def test_query_words_are_not_evidence_of_relevance(self):
+        context = dict(company_name="", sector="Cold chain", industry="Logistics", cin="")
+        queries = self.service.build_queries(**context)
+        self.assertEqual(len(queries), 2)
+        self.assertIn('"Cold chain"', queries[0])
+        self.assertIn('"Logistics"', queries[1])
+        unrelated = {"source_query": queries[0], "title": "Software market update"}
+        result = self.service.score_recommendation(unrelated, **context)
+        self.assertEqual(result["score_explanation"]["matched_context_tokens"], [])
+        relevant = self.service.score_recommendation(dict(unrelated, title="Cold chain outlook"), **context)
+        self.assertGreater(relevant["total_score"], result["total_score"])
+
     def test_requires_deal_context_and_builds_cin_filing_query(self):
         with self.assertRaisesMessage(ValueError, "required"):
             self.service.discover(
@@ -586,6 +605,28 @@ class ResearchAcquisitionWorkflowTests(TestCase):
         self.assertEqual(document.file_url, self.recommendation.url)
         self.assertEqual(document.evidence_json["citations"][0]["page"], 1)
         self.assertEqual(acquisition.citations[0]["label"], "p.1")
+
+        mirror_url = "https://publisher.example/mirror.pdf"
+        mirror = SectorResearchRecommendation.objects.create(
+            deal=self.deal, run=self.recommendation.run,
+            title="Same report mirror", url=mirror_url, canonical_url=mirror_url,
+            retrieved_at=timezone.now(), last_verified_at=timezone.now(),
+        )
+        second = SectorResearchAcquisition.objects.create(
+            deal=self.deal, recommendation=mirror, source_url=mirror_url,
+        )
+        acquisition.status = SectorResearchAcquisition.Status.PARTIAL
+        acquisition.error_code = "INDEXING_FAILED"
+        acquisition.save(update_fields=["status", "error_code"])
+        self.assertEqual(service.attach(second, b"pdf-bytes", {**access, "final_url": mirror_url}), document)
+        second.refresh_from_db()
+        self.assertEqual(second.status, "PARTIAL")
+        self.assertEqual(second.error_code, "INDEXING_FAILED")
+        self.assertEqual(second.access_evidence["deduplicated_from"], str(acquisition.pk))
+        self.assertEqual(DealDocument.objects.filter(deal=self.deal).count(), 1)
+        extract.assert_called_once()
+        vectorize.assert_called_once()
+
 
     @patch.object(ResearchAcquisitionService, "download", side_effect=ResearchAcquisitionError("UNSAFE_URL", "blocked"))
     def test_terminal_failure_never_creates_a_document(self, _download):

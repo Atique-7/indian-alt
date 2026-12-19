@@ -1396,12 +1396,12 @@ class SectorResearchAcquisition(models.Model):
         null=True,
         related_name="research_acquisitions",
     )
-    document = models.OneToOneField(
+    document = models.ForeignKey(
         DealDocument,
         on_delete=models.SET_NULL,
         null=True,
         blank=True,
-        related_name="research_acquisition",
+        related_name="research_acquisitions",
     )
     source_url = models.URLField(max_length=2000)
     final_url = models.URLField(max_length=2000, blank=True)

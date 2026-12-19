@@ -40,6 +40,7 @@ class Meeting(models.Model):
 
 
 class MeetingNote(models.Model):
+    is_reference_call = models.BooleanField(default=False)
     id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
     title = models.CharField(max_length=255, blank=True, default='')
     body = models.TextField(help_text='Raw meeting note text from manual entry or email ingestion')

@@ -109,6 +109,26 @@ class PersistentMeetingSignalTests(TestCase):
         self.client = APIClient()
         self.client.force_authenticate(self.user)
 
+    @patch('ai_orchestrator.services.embedding_processor.EmbeddingService.vectorize_meeting_note', return_value=True)
+    def test_reference_note_search_and_source_access_preserve_deals(self, _vectorize):
+        url = '/api/meetings/meeting-notes/'
+        created = self.client.post(url, {'title': 'Supplier call', 'body': 'Delivery times',
+            'is_reference_call': True, 'deal_ids': [str(self.deal.id)]}, format='json')
+        self.assertEqual(created.status_code, 201, created.data)
+        note_id = created.data['id']
+        params = {'deals': str(self.deal.id), 'is_reference_call': 'true', 'search': 'Delivery'}
+        self.assertEqual(self.client.get(url, params).data['count'], 1)
+        updated = self.client.patch(f'{url}{note_id}/', {'is_reference_call': False}, format='json')
+        self.assertEqual(updated.status_code, 200, updated.data)
+        self.assertEqual(self.client.get(url, params).data['count'], 0)
+        source = self.client.get(url, {'deals': str(self.deal.id), 'id': note_id}).data
+        self.assertEqual(source['count'], 1)
+        self.assertEqual(source['results'][0]['body'], 'Delivery times')
+        another_deal = Deal.objects.create(title="Other deal")
+        scoped = self.client.get(url, {'deals': str(another_deal.pk), 'id': note_id})
+        self.assertEqual(scoped.status_code, 200)
+        self.assertEqual(scoped.data['count'], 0)
+
     def _result(self, passage='Customer A is 45% of revenue.'):
         return {
             'red_signals': [{

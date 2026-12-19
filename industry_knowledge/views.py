@@ -31,6 +31,7 @@ from .services import (
     merge_industries,
     pull_industry_news,
     reconcile_industry_taxonomy,
+    IndustrySearchUnavailable,
     sync_industries_from_deals,
 )
 
@@ -204,7 +205,10 @@ class IndustryViewSet(viewsets.ModelViewSet):
     @action(detail=True, methods=["post"], url_path="pull-news")
     def pull_news(self, request, pk=None):
         industry = self.get_object()
-        articles = pull_industry_news(industry)
+        try:
+            articles = pull_industry_news(industry)
+        except IndustrySearchUnavailable as exc:
+            return Response({"detail": str(exc)}, status=status.HTTP_503_SERVICE_UNAVAILABLE)
         return Response(IndustryNewsArticleSerializer(articles, many=True).data)
 
     @action(detail=True, methods=["post"], url_path="start-research")

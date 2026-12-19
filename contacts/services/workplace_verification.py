@@ -61,6 +61,11 @@ class WorkplaceVerificationService:
             results_per_query=5,
             max_results=10,
         )
+        search_status = getattr(self.search_service, "last_status", "")
+        failure = {
+            "planning_failed": "The search planner is unavailable. No workplace search ran.",
+            "failed": "The search provider could not complete workplace verification.",
+        }.get(search_status, "")
         eligible = [
             result for result in results
             if self._is_permitted_result(result.get('url'))
@@ -77,16 +82,18 @@ class WorkplaceVerificationService:
             system_prompt=policy_system,
             user_prompt='\n'.join(queries),
             raw_response=json.dumps(eligible, ensure_ascii=False, default=str),
-            parsed_json=proposal or {'status': 'NO_SUGGESTION'},
+            parsed_json=proposal or {'status': 'FAILED' if failure else 'NO_SUGGESTION'},
             source_metadata={
                 'contact_id': str(contact.id),
                 'queries': queries,
                 'result_count': len(eligible),
+                'search_status': search_status,
                 'blocked_domains': sorted(BLOCKED_DOMAINS),
                 'human_review_required': True,
             },
-            is_success=True,
-            status='COMPLETED',
+            is_success=not failure,
+            status='FAILED' if failure else 'COMPLETED',
+            error_message=failure,
             completed_at=timezone.now(),
             pipeline=policy_stage.pipeline,
             pipeline_stage=query_stage.stage,

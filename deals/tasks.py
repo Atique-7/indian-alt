@@ -4206,12 +4206,18 @@ def fetch_company_news_async_task(deal_id: str, instruction: str = "", existing_
             context=search_context_data, time_range="year",
         )
         recent_status = search_service.last_status
+        if recent_status == "planning_failed":
+            raise RuntimeError("The search planner is unavailable. No company news search ran.")
         recent_plan = getattr(search_service, "last_plan", {})
         background_results = search_service.search_many(
             background_queries, results_per_query=8, max_results=12,
             context={**search_context_data, "purpose": "historical company litigation and promoter risks; no date restriction"},
         )
         background_status = search_service.last_status
+        if not recent_results and not background_results and (
+            recent_status in {"failed", "partial"} or background_status in {"planning_failed", "failed", "partial"}
+        ):
+            raise RuntimeError("The company news search could not complete. No news memo was generated.")
         background_plan = getattr(search_service, "last_plan", {})
         company_results = select_evidence(recent_results + background_results, deal.title, generated_at.date())
         undated_count = sum(not item.get("published_date") for item in company_results)
@@ -5019,12 +5025,13 @@ def discover_sector_reports_task(deal_id: str, run_id: str | None = None) -> dic
                 run=run,
                 payload=payload,
             )
-            run.status = SectorResearchDiscoveryRun.Status.COMPLETED
+            run.status = payload["status"]
+            run.error = payload.get("error", "")
             run.queries = payload.get("queries", [])
             run.completed_at = timezone.now()
             run.save(
                 update_fields=[
-                    "status", "queries", "completed_at", "updated_at",
+                    "status", "error", "queries", "completed_at", "updated_at",
                 ]
             )
             payload["run_id"] = str(run.id)
@@ -5037,7 +5044,7 @@ def discover_sector_reports_task(deal_id: str, run_id: str | None = None) -> dic
                     f"Discovered and ranked {len(persisted)} public research sources."
                 )
                 audit_log.parsed_json = {
-                    "status": "COMPLETED",
+                    "status": run.status,
                     "run_id": str(run.id),
                     "result_count": len(persisted),
                     "queries": payload.get("queries", []),

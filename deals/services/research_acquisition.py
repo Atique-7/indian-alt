@@ -143,6 +143,7 @@ class ResearchAcquisitionService:
             deal=acquisition.deal,
             checksum_sha256=checksum,
             document__isnull=False,
+            status__in=[SectorResearchAcquisition.Status.COMPLETED, SectorResearchAcquisition.Status.PARTIAL],
         ).exclude(pk=acquisition.pk).select_related("document").first()
         if duplicate:
             acquisition.document = duplicate.document
@@ -152,7 +153,9 @@ class ResearchAcquisitionService:
             acquisition.content_length = access["content_length"]
             acquisition.access_evidence = {**access, "deduplicated_from": str(duplicate.id)}
             acquisition.citations = duplicate.citations
-            acquisition.status = SectorResearchAcquisition.Status.COMPLETED
+            acquisition.status = duplicate.status
+            acquisition.error_code = duplicate.error_code
+            acquisition.error_detail = duplicate.error_detail
             acquisition.completed_at = timezone.now()
             acquisition.save()
             return duplicate.document

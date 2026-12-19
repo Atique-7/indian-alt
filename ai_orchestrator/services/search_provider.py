@@ -206,14 +206,21 @@ class SearXNGProviderService:
         engine_subset: list[str] | None = None,
         time_range: str | None = None,
         audit_context: dict[str, Any] | None = None,
+        outcome: dict[str, str] | None = None,
     ) -> list[dict[str, Any]]:
         """Return normalized SearXNG results, keeping source metadata for grounding."""
+        def record_status(status: str) -> None:
+            if outcome is None:
+                self.last_status = status
+            else:
+                outcome["status"] = status
+
         query = self.sanitize_query(query)
         if not query:
-            self.last_status = "no_results"
+            record_status("no_results")
             return []
         raw_results: list[dict[str, Any]] = []
-        self.last_status = "searching"
+        record_status("searching")
         had_error = False
         selected_engines = engine_subset if engine_subset is not None else self.engines
         engine_order = (
@@ -235,7 +242,7 @@ class SearXNGProviderService:
             except Exception:
                 cached = None
             if isinstance(cached, list):
-                self.last_status = "cache_hit"
+                record_status("cache_hit")
                 record_web_search_telemetry(query, selected_engines, len(cached), is_cache_hit=True)
                 self._finish_search_audit(
                     search_audit, audit_started_at, query=query, status="cache_hit",
@@ -271,6 +278,7 @@ class SearXNGProviderService:
                 if raw_results:
                     break
                 engine_errors = payload.get("unresponsive_engines") or []
+                had_error |= bool(engine_errors)
                 logger.warning(
                     "SearXNG engine %s returned no results for %r%s",
                     engine or "default",
@@ -344,7 +352,7 @@ class SearXNGProviderService:
                 "score": item.get("score"),
             })
         search_status = "completed" if results else ("failed" if had_error else "no_results")
-        self.last_status = search_status
+        record_status(search_status)
         if results and self.cache_ttl:
             try:
                 cache.set(cache_key, results, timeout=self.cache_ttl)
@@ -462,6 +470,7 @@ class SearXNGProviderService:
             return []
 
         results_by_query: dict[str, list[dict[str, Any]]] = {}
+        outcomes = {query: {} for query in unique_queries}
         worker_count = max(1, min(self.search_workers, len(unique_queries)))
         with ThreadPoolExecutor(max_workers=worker_count) as executor:
             future_queries = {
@@ -472,6 +481,7 @@ class SearXNGProviderService:
                     aggregate_engines=True,
                     engine_subset=engine_subset if engine_subset is not None else self.engine_subset_for_query(query),
                     time_range=time_range or plan.get("time_range"),
+                    outcome=outcomes[query],
                     audit_context={
                         **self.audit_context,
                         "search_context": context or {},
@@ -486,7 +496,9 @@ class SearXNGProviderService:
                 except Exception as exc:
                     logger.warning("SearXNG query failed for %r: %s", query, exc)
                     results_by_query[query] = []
+                    outcomes[query]["status"] = "failed"
 
+        failed_count = sum(outcome.get("status") == "failed" for outcome in outcomes.values())
         combined: list[dict[str, Any]] = []
         seen_urls: set[str] = set()
         result_limit = max_results if max_results is not None else self.max_results
@@ -505,9 +517,12 @@ class SearXNGProviderService:
                 seen_urls.add(key)
                 combined.append(result)
                 if len(combined) >= result_limit:
-                    self.last_status = "completed"
+                    self.last_status = "partial" if failed_count else "completed"
                     return combined
-        self.last_status = "completed" if combined else "no_results"
+        if failed_count:
+            self.last_status = "failed" if failed_count == len(unique_queries) else "partial"
+        else:
+            self.last_status = "completed" if combined else "no_results"
         return combined
 
     @staticmethod
@@ -537,8 +552,12 @@ class SearXNGProviderService:
         if not results:
             if self.last_status == "planning_failed":
                 return "Web search was not performed because intent inference was unavailable or invalid. Do not claim public sources were checked."
+            if self.last_status in {"failed", "partial"}:
+                return "The web search provider could not complete the request. No public evidence was retrieved."
             return "Web search returned no relevant results."
         lines = [f"### {heading} ###"]
+        if self.last_status == "partial":
+            lines.append("Some public searches failed. Treat the retrieved evidence as incomplete.")
         for index, result in enumerate(results, 1):
             item_lines = [
                 f"[S{index}] {result.get('title') or 'Untitled result'}",

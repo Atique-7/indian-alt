@@ -897,6 +897,23 @@ class ScreenerUrlResolutionTests(SimpleTestCase):
         self.assertEqual(_normalize_screener_url("https://www.screener.in/screens/1/"), "")
         self.assertEqual(_normalize_screener_url("https://www.screener.in:bad/company/PEER/"), "")
 
+    def test_conflicting_screener_url_and_ticker_are_rejected_before_fetch(self):
+        service = ScreenerCompanyService()
+        with patch.object(service, "fetch_screener_direct_snapshot") as direct:
+            with self.assertRaisesRegex(ValueError, "different companies"):
+                service.fetch_public_company_snapshot("Infosys", ticker="INFY",
+                    screener_url="https://www.screener.in/company/TCS/consolidated/")
+        direct.assert_not_called()
+
+    def test_exact_name_uses_direct_screener_lookup_without_model(self):
+        service = ScreenerCompanyService()
+        service.search_company = MagicMock(return_value={"company_name": "Infosys Ltd", "ticker": "INFY"})
+        service.fetch_screener_direct_snapshot = MagicMock(
+            return_value={"is_listed": True, "company_name": "Infosys Ltd", "ticker": "INFY"})
+        service.resolve_screener_url = MagicMock()
+        self.assertEqual(service.fetch_public_company_snapshot("Infosys")["ticker"], "INFY")
+        service.resolve_screener_url.assert_not_called()
+
     def test_supplied_url_is_fetched_without_search_resolution(self):
         service = ScreenerCompanyService()
         service.fetch_screener_direct_snapshot = MagicMock(return_value={
@@ -1019,9 +1036,9 @@ class CompetitorSearchPipelineTests(TestCase):
         )
 
         self.assertEqual(snapshot["market_cap"], 15192.44)
-        self.assertEqual(snapshot["trading_comps"]["ev"], 15192.44)
+        self.assertIsNone(snapshot["trading_comps"]["ev"])
         self.assertEqual(snapshot["trading_comps"]["equity_value"], 15192.44)
-        self.assertAlmostEqual(snapshot["trading_comps"]["ev_sales"], 15192.44 / 2392.0)
+        self.assertIsNone(snapshot["trading_comps"]["ev_sales"])
 
     @patch("deals.tasks.EmbeddingService")
     @patch("ai_orchestrator.services.llm_providers.VLLMProviderService")
@@ -1359,13 +1376,13 @@ class CompetitorSearchPipelineTests(TestCase):
         self.assertEqual(pl.data["ebitda"], 80.0)
         self.assertEqual(pl.data["pat"], 50.0)
         self.assertEqual(pl.data["equity_value"], 1111.25)
-        self.assertEqual(pl.data["ev"], 1111.25)
+        self.assertIsNone(pl.data["ev"])
         self.assertEqual(pl.data["sales"], 500.0)
-        self.assertEqual(pl.data["ev_sales"], 2.2225)
-        self.assertEqual(pl.data["ev_ebitda"], 13.890625)
+        self.assertIsNone(pl.data["ev_sales"])
+        self.assertIsNone(pl.data["ev_ebitda"])
         self.assertEqual(profile.public_market_snapshot["trading_comps"]["investor"], "Listed")
         self.assertEqual(profile.public_market_snapshot["trading_comps"]["equity_value"], 1111.25)
-        self.assertEqual(profile.public_market_snapshot["trading_comps"]["ev"], 1111.25)
+        self.assertIsNone(profile.public_market_snapshot["trading_comps"]["ev"])
         self.assertEqual(profile.financial_statements.filter(statement_type="balance_sheet").count(), 1)
         self.assertEqual(profile.financial_statements.filter(statement_type="cash_flow").count(), 1)
         self.assertEqual(profile.financial_statements.filter(statement_type="screener_quarterly").count(), 1)

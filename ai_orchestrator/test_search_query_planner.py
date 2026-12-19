@@ -87,3 +87,20 @@ class SearchQueryPlannerTests(SimpleTestCase):
         })}
         plan = SearchQueryPlanner(provider).plan(["company"], SearXNGProviderService.sanitize_query)
         self.assertNotIn("@", plan["queries"][0])
+
+    @patch("ai_orchestrator.services.search_query_planner.SearchQueryPlanner.plan")
+    def test_batch_distinguishes_failed_partial_and_empty_queries(self, planner):
+        planner.return_value = {"source": "vm", "queries": ["first", "second"], "time_range": None}
+        service = SearXNGProviderService()
+        for statuses, expected in [
+            ({"first": "failed", "second": "failed"}, "failed"),
+            ({"first": "failed", "second": "no_results"}, "partial"),
+            ({"first": "no_results", "second": "no_results"}, "no_results"),
+        ]:
+            def search(query, _limit, *, outcome, **kwargs):
+                outcome["status"] = statuses[query]
+                return []
+
+            with patch.object(service, "_search_results", side_effect=search):
+                self.assertEqual(service.search_many(["seed"]), [])
+                self.assertEqual(service.last_status, expected)

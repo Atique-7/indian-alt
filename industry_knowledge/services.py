@@ -11,6 +11,18 @@ from django.utils import timezone
 from .models import IATheme, NewsArticle
 
 
+class IndustrySearchUnavailable(RuntimeError):
+    pass
+
+
+def _check_search_completed(provider):
+    status = provider.last_status
+    if status == "planning_failed":
+        raise IndustrySearchUnavailable("The search planner is unavailable. No publisher search ran.")
+    if status in {"failed", "partial"}:
+        raise IndustrySearchUnavailable("The search provider could not complete all queries.")
+
+
 def _search_entries(source):
     if source.requires_licensed_api and not source.feed_url:
         raise ValueError("This publisher requires an approved feed or API URL.")
@@ -24,6 +36,7 @@ def _search_entries(source):
         f"site:{domain} latest startup investment industry news India", num_results=30,
         context={"purpose": "industry news", "domain": domain, "geography": "India"},
     )
+    _check_search_completed(provider)
     return [{
         "title": item.get("title", ""), "url": item.get("url", ""),
         "summary": item.get("snippet", ""), "author": "",
@@ -314,12 +327,17 @@ def pull_industry_news(industry, limit: int = 15):
         searches.append((IndustryNewsArticle.Category.REPORT, f'site:{domain} "{industry.name}" India research report'))
     if industry.research_instructions.strip():
         searches.append((IndustryNewsArticle.Category.REPORT, f'"{industry.name}" {industry.research_instructions[:500]}'))
+    completed = []
     for category, search_query in searches:
         results = provider.search_results(
             search_query,
             num_results=limit,
             context={"purpose": category.lower(), "industry": industry.name, "geography": "India"},
         )
+        _check_search_completed(provider)
+        completed.append((category, results))
+
+    for category, results in completed:
         for hit in results:
             url = hit.get("url")
             title = (hit.get("title") or "").strip()

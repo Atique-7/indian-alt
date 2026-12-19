@@ -116,7 +116,7 @@ class MeetingNoteViewSet(ErrorHandlingMixin, viewsets.ModelViewSet):
     search_fields = ['title', 'body', 'summary', 'attendees', 'action_items', 'decisions', 'location']
     ordering_fields = ['meeting_at', 'created_at', 'updated_at']
     ordering = ['-meeting_at', '-created_at']
-    filterset_fields = ['source', 'is_indexed', 'deals']
+    filterset_fields = ['source', 'is_indexed', 'deals', 'is_reference_call', 'id']
 
     @staticmethod
     def _can_review_deal(request, deal):

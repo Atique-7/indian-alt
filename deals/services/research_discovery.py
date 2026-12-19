@@ -201,6 +201,14 @@ class ResearchDiscoveryService:
             max_results=40,
             context={"purpose": "industry reports", "company": title, "sector": sector, "industry": industry},
         )
+        provider_status = getattr(self.search_service, "last_status", None)
+        if provider_status == "planning_failed":
+            raise RuntimeError("The search planner could not prepare queries. No publisher search ran.")
+        if provider_status == "failed":
+            raise RuntimeError("The search provider could not complete the queries.")
+        planned = getattr(self.search_service, "last_plan", None)
+        if isinstance(planned, dict):
+            queries = planned.get("queries") or queries
         recommendations = []
         seen_urls = set()
         for result in results:
@@ -236,7 +244,8 @@ class ResearchDiscoveryService:
             reverse=True,
         )
         return {
-            "status": "COMPLETED",
+            "status": "PARTIAL" if provider_status == "partial" else "COMPLETED",
+            "error": "Some publisher searches failed." if provider_status == "partial" else "",
             "queries": queries,
             "retrieved_at": timezone.now().isoformat(),
             "recommendations": recommendations,
@@ -269,7 +278,6 @@ class ResearchDiscoveryService:
         result_tokens = self._context_tokens(
             recommendation.get("title", ""),
             recommendation.get("snippet", ""),
-            recommendation.get("source_query", ""),
         )
         overlap = (
             len(context_tokens.intersection(result_tokens)) / len(context_tokens)
@@ -418,15 +426,20 @@ class ResearchDiscoveryService:
         industry: str,
         cin: str,
     ) -> list[str]:
-        market = " ".join(value for value in (sector, industry) if value).strip()
-        company = company_name or cin
+        # A subsector and its parent rarely occur as a single exact phrase.
+        markets = dict.fromkeys(value.strip() for value in (sector, industry) if value.strip())
         queries = [
             f'"{market}" India industry report market study filetype:pdf'
-            if market
-            else f'"{company}" India industry report filetype:pdf',
-            f'"{company}" annual report filing filetype:pdf',
-            f'"{company}" brokerage research equity report',
+            for market in markets
         ]
+        company = company_name or cin
+        if company:
+            if not markets:
+                queries.append(f'"{company}" India industry report filetype:pdf')
+            queries.extend([
+                f'"{company}" annual report filing filetype:pdf',
+                f'"{company}" brokerage research equity report',
+            ])
         if cin:
             queries.append(f'"{cin}" MCA ROC filing')
         return list(dict.fromkeys(query for query in queries if query.strip()))
